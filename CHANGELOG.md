@@ -1,5 +1,23 @@
 # Changelog — PraxiOS
 
+## [1.30.0] — 2026-11-02 — Rezepte & Atteste: Register, Entwürfe, Versionen und QES-Sperren
+
+### Neu
+- **Vollregister** für Privatrezepte, Atteste/AU und Praxisbedarf: Volltextsuche, Typ-/Statusfilter und sortierbare Spalten (Datum, Patient, Typ, Status, Version, QES)
+- **Gemeinsamer Editor** in Register und Patientenakte: Entwurf speichern, direkt finalisieren oder als neue Version speichern; PDF-Vorschau aus dem aktuellen Formularstand in separatem Popup (A5/A4, AU-Ausfertigung wählbar)
+- **Finalisierte Dokumente bleiben editierbar**: jede Änderung erzeugt eine neue PDF-/Inhaltsversion inklusive Historie und Ersteller; Basisversionsschutz gegen gleichzeitige Überschreibungen
+- **AU als Paar**: Arbeitgeber- und Krankenkassenexemplar werden gemeinsam bearbeitet; Diagnose/ICD liegt ausschließlich im Kassenexemplar
+- **QES-Sperre** bereits ab Signaturauftrag für Bearbeiten, Löschen und erneutes Signieren; `declined`/Abbruch gibt wieder frei. QES ist für Rezepte, Praxisbedarf und freie Atteste verfügbar, nicht für AU
+- **QES-Versionsbezug**: jeder Auftrag speichert die exakte signierte Dokumentversion; Status-/Abschlussdialog bleibt auch während der Sperre erreichbar
+- **Agent-API**: Rezept-Entwürfe via `status:"entwurf"`, Detail lesen, `PUT /rezept/:id`, `POST /rezept/:id/finalisieren`, Vorschau und Versionsliste
+
+### Migration (automatisch beim Start)
+- `rezepte`: Status, aktuelle Version, Finalisierungs-/Änderungsdatum und AU-Gruppen-ID; Bestand wird als **finalisierte Version 1** übernommen
+- Neue Tabelle `rezept_versionen` mit Backfill der bestehenden PDFs; `qes_signierungen.rezept_version`
+- Eindeutig passende Alt-AUs werden als Paar verknüpft; im Arbeitgeber-JSON gespeicherte ICD-Felder werden entfernt
+
+---
+
 ## [1.29.0] — 2026-10-27 — Therapieplan-Export: PDF für Patienten + Excel
 
 ### Neu (Pläne für die analoge Akte und direkt für Patienten)

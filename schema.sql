@@ -980,15 +980,38 @@ CREATE TABLE `rezepte` (
   `patient_id` bigint unsigned DEFAULT NULL,
   `typ` enum('rezept','attest','praxisbedarf') COLLATE utf8mb4_unicode_ci NOT NULL,
   `inhalt` text COLLATE utf8mb4_unicode_ci NOT NULL,
+  `gruppe_id` varchar(36) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `status` enum('entwurf','finalisiert') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'finalisiert',
+  `aktuelle_version` int NOT NULL DEFAULT '1',
+  `finalized_at` timestamp NULL DEFAULT NULL,
   `document_id` bigint unsigned DEFAULT NULL,
   `created_by` bigint unsigned DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   KEY `rezepte_patient_idx` (`patient_id`),
+  KEY `rezepte_gruppe_idx` (`gruppe_id`),
   CONSTRAINT `rezepte_patient_fk` FOREIGN KEY (`patient_id`) REFERENCES `customers` (`id`) ON DELETE CASCADE,
   CONSTRAINT `rezepte_document_fk` FOREIGN KEY (`document_id`) REFERENCES `documents` (`id`) ON DELETE SET NULL,
   CONSTRAINT `rezepte_user_fk` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `rezept_versionen` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `rezept_id` bigint unsigned NOT NULL,
+  `version` int NOT NULL,
+  `inhalt` text COLLATE utf8mb4_unicode_ci NOT NULL,
+  `document_id` bigint unsigned NOT NULL,
+  `created_by` bigint unsigned DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `rezept_version_eindeutig` (`rezept_id`,`version`),
+  KEY `rezept_version_dokument_idx` (`document_id`),
+  CONSTRAINT `rv_rezept_fk` FOREIGN KEY (`rezept_id`) REFERENCES `rezepte` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `rv_dokument_fk` FOREIGN KEY (`document_id`) REFERENCES `documents` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `rv_user_fk` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE `kostenplaene` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `patient_id` bigint unsigned NOT NULL,
@@ -1035,6 +1058,7 @@ CREATE TABLE `kostenplan_positionen` (
 CREATE TABLE `qes_signierungen` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `rezept_id` bigint unsigned NOT NULL,
+  `rezept_version` int DEFAULT NULL,
   `member_id` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
   `status` enum('ausstehend','signiert','abgelehnt','versandt') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ausstehend',
   `apotheke_email` varchar(320) COLLATE utf8mb4_unicode_ci DEFAULT NULL,

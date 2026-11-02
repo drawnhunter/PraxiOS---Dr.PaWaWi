@@ -137,6 +137,12 @@ export const rezepte = mysqlTable(
     ),
     typ: mysqlEnum("typ", ["rezept", "attest", "praxisbedarf"]).notNull(),
     inhalt: text("inhalt").notNull(), // JSON: RezeptInhalt | AttestInhalt
+    /** Gemeinsame ID der beiden AU-Ausfertigungen; sonst null. */
+    gruppeId: varchar("gruppe_id", { length: 36 }),
+    /** Entwürfe bleiben ohne Versionszuwachs editierbar; Finalisiertes versioniert. */
+    status: mysqlEnum("status", ["entwurf", "finalisiert"]).notNull().default("finalisiert"),
+    aktuelleVersion: int("aktuelle_version").notNull().default(1),
+    finalizedAt: timestamp("finalized_at"),
     documentId: bigint("document_id", { mode: "number", unsigned: true }).references(
       () => documents.id,
       { onDelete: "set null" },
@@ -146,10 +152,37 @@ export const rezepte = mysqlTable(
       { onDelete: "set null" },
     ),
     createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
   },
-  (t) => [index("rezepte_patient_idx").on(t.patientId)],
+  (t) => [index("rezepte_patient_idx").on(t.patientId), index("rezepte_gruppe_idx").on(t.gruppeId)],
 );
 export type Rezept = typeof rezepte.$inferSelect;
+
+/** PDF-/Inhaltsversionen eines Rezepts oder Attests (1.30.0). */
+export const rezeptVersionen = mysqlTable(
+  "rezept_versionen",
+  {
+    id: serial("id").primaryKey(),
+    rezeptId: bigint("rezept_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => rezepte.id, { onDelete: "cascade" }),
+    version: int("version").notNull(),
+    inhalt: text("inhalt").notNull(),
+    documentId: bigint("document_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
+    createdBy: bigint("created_by", { mode: "number", unsigned: true }).references(
+      () => users.id,
+      { onDelete: "set null" },
+    ),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("rezept_version_eindeutig").on(t.rezeptId, t.version),
+    index("rezept_version_dokument_idx").on(t.documentId),
+  ],
+);
+export type RezeptVersion = typeof rezeptVersionen.$inferSelect;
 
 // ── QES-Signierungen (1.28.0): qualifizierte elektronische Signatur (eIDAS,
 // Sproof) — Rezepte digital signieren + an die Apotheke senden ─────────────
@@ -158,6 +191,8 @@ export const qesSignierungen = mysqlTable("qes_signierungen", {
   rezeptId: bigint("rezept_id", { mode: "number", unsigned: true })
     .notNull()
     .references(() => rezepte.id, { onDelete: "cascade" }),
+  /** Exakte Inhalts-/PDF-Version, die bei Sproof vorgelegt wurde (1.30.0). */
+  rezeptVersion: int("rezept_version"),
   /** Sproof memberId (dient zum Status-Abruf + Download) */
   memberId: varchar("member_id", { length: 100 }).notNull(),
   status: mysqlEnum("status", ["ausstehend", "signiert", "abgelehnt", "versandt"])

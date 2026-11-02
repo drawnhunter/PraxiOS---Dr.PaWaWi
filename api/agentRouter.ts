@@ -13,7 +13,7 @@ import { getDb } from "./queries/connection";
 import {
   agentTokens, agentAufgaben, agentLog, companySettings,
   customers, invoices, invoiceItems, planEntries, products, reminders, bankImporte,
-  rezepte, therapyPlans,
+  rezepte, qesSignierungen, therapyPlans,
 } from "@db/schema";
 import { naechstePatientenNr } from "./lib/patientenNr";
 import { APP_VERSION } from "./lib/version";
@@ -1274,6 +1274,9 @@ app.get("/rezepte", async (c) => {
       id: r.id,
       quelle: "rezept",
       typ: r.typ,
+      status: r.status,
+      version: r.aktuelleVersion,
+      gruppeId: r.gruppeId,
       erstelltAm: r.createdAt,
       patient: r.patientId ? patientMaske(patienten.get(r.patientId)!, pseudo) : null,
       hinweis: "Nur Metadaten — PDF-Inhalte verlassen den Server nicht (Gesundheitsdaten).",
@@ -1300,6 +1303,7 @@ app.get("/rezepte", async (c) => {
 app.post("/rezept", async (c) => {
   const body = await bodyLesen(c);
   const db = getDb();
+  const status = body.status === "entwurf" ? "entwurf" as const : "finalisiert" as const;
 
   let patient: Kunde | undefined;
   if (body.patientId) {
@@ -1334,7 +1338,7 @@ app.post("/rezept", async (c) => {
   const cryptoM = await import("node:crypto");
   const fsP = await import("node:fs/promises");
   const pathM = await import("node:path");
-  const { documents } = await import("@db/schema");
+  const { documents, rezeptVersionen } = await import("@db/schema");
   const { env } = await import("./lib/env");
   const { renderRezeptPdf } = await import("./rezeptPdf");
 
@@ -1364,6 +1368,7 @@ app.post("/rezept", async (c) => {
     },
     signaturBild: praxis.signaturBild,
     datum: heuteDe,
+    entwurf: status === "entwurf",
   });
 
   const internerName = `${Date.now()}-${cryptoM.randomBytes(6).toString("hex")}.pdf`;
@@ -1380,6 +1385,7 @@ app.post("/rezept", async (c) => {
       dateipfad: relativerPfad,
       mimeType: "application/pdf",
       groesse: pdfBuf.length,
+      notiz: status === "entwurf" ? "Entwurf" : "Version 1",
       quelle: "agent",
     })
     .$returningId();
@@ -1390,15 +1396,24 @@ app.post("/rezept", async (c) => {
       patientId: patient.id,
       typ: "rezept",
       inhalt: JSON.stringify({ medikamente, hinweis: body.notiz ?? null }),
+      status,
+      aktuelleVersion: 1,
+      finalizedAt: status === "finalisiert" ? new Date() : null,
       documentId,
     })
     .$returningId();
+  await db.insert(rezeptVersionen).values({
+    rezeptId: id,
+    version: 1,
+    inhalt: JSON.stringify({ medikamente, hinweis: body.notiz ?? null }),
+    documentId,
+  });
 
   const { schreibeTimeline } = await import("./lib/timeline");
   await schreibeTimeline({
     patientId: patient.id,
     typ: "dokument",
-    titel: "Privatrezept erstellt (Agent)",
+    titel: status === "entwurf" ? "Rezept-Entwurf erstellt (Agent)" : "Privatrezept erstellt (Agent)",
     beschreibung: medikamente.map((m) => m.name).join(", "),
   });
   await audit("rezept_erstellt", { id, patientId: patient.id, positionen: medikamente.length });
@@ -1409,8 +1424,115 @@ app.post("/rezept", async (c) => {
     patient: patient.synonym ?? `P-${String(patient.id).padStart(4, "0")}`,
     dateiname: `Privatrezept ${heuteDe}.pdf`,
     format: "a5",
-    hinweis: "Rezept als PDF angelegt (A5, Signatur-Stempel). Nächster Schritt: Versand/Übergabe.",
+    status,
+    version: 1,
+    hinweis: status === "entwurf" ? "Entwurf mit Wasserzeichen angelegt. Später per /rezept/:id/finalisieren abschließen." : "Rezept als PDF angelegt (A5, Signatur-Stempel). Nächster Schritt: Versand/Übergabe.",
   });
+});
+
+// ── Rezept-/Attest-Editor (1.30.0): lesen, versionieren, finalisieren ──────
+function rezeptEditorFehler(c: Context, e: unknown) {
+  let status: 400 | 404 | 409 | 412 | 500 = 500;
+  if (e instanceof TRPCError) {
+    if (e.code === "BAD_REQUEST") status = 400;
+    else if (e.code === "NOT_FOUND") status = 404;
+    else if (e.code === "CONFLICT") status = 409;
+    else if (e.code === "PRECONDITION_FAILED") status = 412;
+  }
+  return c.json({ fehler: e instanceof Error ? e.message : String(e) }, status);
+}
+
+app.get("/rezept/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const db = getDb();
+  const r = await db.query.rezepte.findFirst({ where: eq(rezepte.id, id) });
+  if (!r) return c.json({ fehler: "Dokument nicht gefunden." }, 404);
+  const qes = await db.query.qesSignierungen.findFirst({
+    where: eq(qesSignierungen.rezeptId, id),
+    orderBy: [desc(qesSignierungen.createdAt)],
+  });
+  return c.json({
+    ok: true,
+    id: r.id,
+    typ: r.typ,
+    patientId: r.patientId,
+    inhalt: JSON.parse(r.inhalt),
+    gruppeId: r.gruppeId,
+    status: r.status,
+    version: r.aktuelleVersion,
+    documentId: r.documentId,
+    qesStatus: qes?.status ?? null,
+    qesVersion: qes?.rezeptVersion ?? null,
+    gesperrt: qes?.status === "ausstehend" || qes?.status === "signiert" || qes?.status === "versandt",
+  });
+});
+
+app.put("/rezept/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  try {
+    const caller = await rechnungCaller();
+    const r = await caller.rezepte.aktualisieren({
+      id,
+      inhalt: body.inhalt,
+      basisVersion: body.basisVersion === undefined ? undefined : Number(body.basisVersion),
+    });
+    await audit("rezept_aktualisiert", { id, version: r.version });
+    return c.json(r);
+  } catch (e) {
+    return rezeptEditorFehler(c, e);
+  }
+});
+
+app.post("/rezept/:id/finalisieren", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  try {
+    const caller = await rechnungCaller();
+    const r = await caller.rezepte.finalisieren({
+      id,
+      basisVersion: body.basisVersion === undefined ? undefined : Number(body.basisVersion),
+    });
+    await audit("rezept_finalisiert", { id, version: r.version });
+    return c.json(r);
+  } catch (e) {
+    return rezeptEditorFehler(c, e);
+  }
+});
+
+app.get("/rezept/:id/vorschau", async (c) => {
+  const id = Number(c.req.param("id"));
+  const format = c.req.query("format") === "a4" ? "a4" as const : "a5" as const;
+  try {
+    const caller = await rechnungCaller();
+    const r = await caller.rezepte.vorschauGespeichert({ id, format });
+    await audit("rezept_vorschau", { id, format });
+    return c.json({ ok: true, ...r, mime: "application/pdf" });
+  } catch (e) {
+    return rezeptEditorFehler(c, e);
+  }
+});
+
+app.get("/rezept/:id/versionen", async (c) => {
+  const id = Number(c.req.param("id"));
+  try {
+    const caller = await rechnungCaller();
+    const r = await caller.rezepte.byId({ id });
+    return c.json({
+      ok: true,
+      id,
+      aktuelleVersion: r.aktuelleVersion,
+      versionen: r.versionen.map((v) => ({
+        version: v.version,
+        dateiname: v.dokument.dateiname,
+        groesse: v.dokument.groesse,
+        erstelltAm: v.createdAt,
+        ersteller: v.ersteller?.name ?? v.ersteller?.username ?? null,
+      })),
+    });
+  } catch (e) {
+    return rezeptEditorFehler(c, e);
+  }
 });
 
 // ══════════════════════════════════════════════════════════════════════════

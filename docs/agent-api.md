@@ -1,7 +1,7 @@
 # Dr.PaWaWi Agent-API — Leitfaden (kanonisch)
 
 **Für externe Agenten (Kimi Claw u. a.).** Diese Datei ist die Referenz —
-gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.29.0**.
+gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.30.0**.
 
 **Pflicht-Regel (alex' Auftrag #182):** Diese Datei wird **bei jedem Release
 mitgepflegt** — jede neue/geänderte Route landet hier UND als Versionshinweis
@@ -17,9 +17,9 @@ GET /api/agent/status
 Authorization: Bearer ax_…
 ```
 
-Antwort: `{ ok: true, produkt: "pawawi", version: "1.29.0", autonomie: "vorschlag" }`.
+Antwort: `{ ok: true, produkt: "pawawi", version: "1.30.0", autonomie: "vorschlag" }`.
 **Immer zuerst aufrufen** — die Versionsangabe sagt dir, welche Endpunkte
-verfügbar sind (diese Doku = v1.29.0). Gibt die Instanz eine ältere Version,
+verfügbar sind (diese Doku = v1.30.0). Gibt die Instanz eine ältere Version,
 gelten nicht alle Endpunkte dieser Liste.
 
 ## 2. Authentifizierung
@@ -66,7 +66,7 @@ E-Mail-Adressen kommen domänen-maskiert. **Klartext nur dort, wo es der
 Auftrag braucht** (z. B. PDF-Erzeugung für den konkreten Patienten). Bank-
 Gegenstellen: bekannte Partner als Synonym, unbekannte maskiert.
 
-## 6. Endpunkt-Katalog (v1.29.0)
+## 6. Endpunkt-Katalog (v1.30.0)
 
 Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 
@@ -96,8 +96,8 @@ Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 |---|---|---|
 | GET | `/therapieplaene` | Liste (`?patientId=`, `?status=`) |
 | GET | `/therapieplan/:id` | Plan + Einträge lesen |
-| GET | `/therapieplan/:id/pdf` | **Patienten-PDF** (1.29.0): Tageskarten mit farbigen Status-Badges; `{ok, dateiname, base64, mime}` |
-| GET | `/therapieplan/:id/xlsx` | **Excel-Rohdaten** (1.29.0): Blatt „Plan“ (Metadaten) + „Einträge“ (alle Einträge, echte Excel-Datumswerte); `{ok, dateiname, base64, mime}` |
+| GET | `/therapieplan/:id/pdf` | **Patienten-PDF** (1.30.0): Tageskarten mit farbigen Status-Badges; `{ok, dateiname, base64, mime}` |
+| GET | `/therapieplan/:id/xlsx` | **Excel-Rohdaten** (1.30.0): Blatt „Plan“ (Metadaten) + „Einträge“ (alle Einträge, echte Excel-Datumswerte); `{ok, dateiname, base64, mime}` |
 | POST | `/therapieplan` (= `/therapieplan-entwurf`) | Plan anlegen `{patientId, titel, vonDatum, bisDatum, eintraege[]}` |
 | POST | `/therapieplan/:id/eintraege` | Einträge füllen — `{eintraege:[…]}`, Einzel-Felder **oder rohes Array** `[{…}]` (1.24.0) |
 | PUT | `/therapieplan/:id/eintraege/:eintragId` | Eintrag ändern (stattgefundene Einträge sind gesperrt) |
@@ -161,11 +161,20 @@ Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 ### Rezepte & Dokumente (Formulare)
 | Methode | Pfad | Zweck |
 |---|---|---|
-| GET | `/rezepte` | Rezepte + hochgeladene Rezept-Dateien (quelle: rezept/dokument-upload) |
-| POST | `/rezept` | Privatrezept erzeugen `{patientId\|patient, positionen[{name,staerke?,menge?,dosierung?,pzn?}], notiz?}` → A5-PDF mit Signatur |
-| POST | `/rezept/:id/qes-signieren` | **QES-Auftrag an Sproof** (1.28.0) `{apothekeEmail?, notiz?}` → Signatur-Link/Sign-ID; Sproof-Zugang nötig |
-| GET | `/rezept/:id/qes-status` | Signaturstatus beim Anbieter + lokalen Ablauf lesen |
-| POST | `/rezept/:id/qes-fertigstellen` | Signiertes PDF in der Akte ablegen; optional `{anApothekeSenden:true, betreff?, text?}` per Mail versenden (Versand-Gate beachten) |
+| GET | `/rezepte` | Rezepte + Uploads; Metadaten inkl. Status, Version und AU-Gruppen-ID |
+| POST | `/rezept` | Privatrezept erzeugen `{patientId\|patient, positionen[{name,staerke?,menge?,dosierung?,pzn?}], notiz?, status?}`; Standard = finalisierte Version 1, optional `status:"entwurf"` mit Wasserzeichen |
+| GET | `/rezept/:id` | Editor-Daten lesen: Typ, Inhalt, Status, aktuelle Version, AU-Gruppe und QES-Sperre (1.30.0) |
+| PUT | `/rezept/:id` | Inhalt ändern `{inhalt, basisVersion?}`; Entwurf bleibt Version N, Finalisiertes wird Version N+1 (1.30.0) |
+| POST | `/rezept/:id/finalisieren` | Entwurf finalisieren `{basisVersion?}`; danach QES-fähig (1.30.0) |
+| GET | `/rezept/:id/vorschau?format=a5\|a4` | Gespeicherte(s) PDF(s) als Base64; bei AU beide Ausfertigungen (1.30.0) |
+| GET | `/rezept/:id/versionen` | Versionshistorie mit Dateiname, Größe, Datum und Ersteller (1.30.0) |
+| POST | `/rezept/:id/qes-signieren` | **QES-Auftrag an Sproof** `{apothekeEmail?, notiz?}`; nur finalisierte Rezepte/Praxisbedarf/freie Atteste, keine AU. Sperrt diese Version sofort |
+| GET | `/rezept/:id/qes-status` | Anbieter- + lokalen Status lesen; `declined`/Abbruch → `abgelehnt` und Dokument wieder bearbeitbar |
+| POST | `/rezept/:id/qes-fertigstellen` | Signiertes PDF der exakten Quellversion in der Akte ablegen; optional `{anApothekeSenden:true, betreff?, text?}` versenden (Versand-Gate beachten) |
+
+**Sperrregel (1.30.0):** `ausstehend`, `signiert` und `versandt` sperren
+Bearbeiten, Löschen und erneutes Signieren. Der Status-/Abschlussdialog bleibt
+erreichbar. `abgelehnt` gibt das Dokument wieder frei.
 
 ### Mail
 | Methode | Pfad | Zweck |

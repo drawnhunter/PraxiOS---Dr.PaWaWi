@@ -197,6 +197,13 @@ const NEUE_SPALTEN: { tabelle: string; spalte: string; ddl: string }[] = [
   { tabelle: "company_settings", spalte: "bg_mitgliedsnummer", ddl: "ALTER TABLE company_settings ADD COLUMN bg_mitgliedsnummer VARCHAR(50) NULL AFTER betriebsnummer" },
   { tabelle: "company_settings", spalte: "ihk", ddl: "ALTER TABLE company_settings ADD COLUMN ihk VARCHAR(60) NULL AFTER bg_mitgliedsnummer" },
   { tabelle: "company_settings", spalte: "glaeubiger_id", ddl: "ALTER TABLE company_settings ADD COLUMN glaeubiger_id VARCHAR(30) NULL AFTER ihk" },
+  // Rezept-/Attest-Editor + Versionierung + AU-Paarung (1.30.0)
+  { tabelle: "rezepte", spalte: "gruppe_id", ddl: "ALTER TABLE rezepte ADD COLUMN gruppe_id VARCHAR(36) NULL AFTER inhalt" },
+  { tabelle: "rezepte", spalte: "status", ddl: "ALTER TABLE rezepte ADD COLUMN status ENUM('entwurf','finalisiert') NOT NULL DEFAULT 'finalisiert' AFTER gruppe_id" },
+  { tabelle: "rezepte", spalte: "aktuelle_version", ddl: "ALTER TABLE rezepte ADD COLUMN aktuelle_version INT NOT NULL DEFAULT 1 AFTER status" },
+  { tabelle: "rezepte", spalte: "finalized_at", ddl: "ALTER TABLE rezepte ADD COLUMN finalized_at TIMESTAMP NULL AFTER aktuelle_version" },
+  { tabelle: "rezepte", spalte: "updated_at", ddl: "ALTER TABLE rezepte ADD COLUMN updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER created_at" },
+  { tabelle: "qes_signierungen", spalte: "rezept_version", ddl: "ALTER TABLE qes_signierungen ADD COLUMN rezept_version INT NULL AFTER rezept_id" },
 ];
 
 const NEUE_TABELLEN: { tabelle: string; ddl: string }[] = [
@@ -244,6 +251,7 @@ const NEUE_TABELLEN: { tabelle: string; ddl: string }[] = [
     ddl: `CREATE TABLE IF NOT EXISTS qes_signierungen (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
       rezept_id BIGINT UNSIGNED NOT NULL,
+      rezept_version INT NULL,
       member_id VARCHAR(100) NOT NULL,
       status ENUM('ausstehend','signiert','abgelehnt','versandt') NOT NULL DEFAULT 'ausstehend',
       apotheke_email VARCHAR(320) NULL,
@@ -663,13 +671,19 @@ const NEUE_TABELLEN: { tabelle: string; ddl: string }[] = [
     tabelle: "rezepte",
     ddl: `CREATE TABLE IF NOT EXISTS rezepte (
       id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      patient_id BIGINT UNSIGNED NOT NULL,
-      typ ENUM('rezept','attest') NOT NULL,
+      patient_id BIGINT UNSIGNED NULL,
+      typ ENUM('rezept','attest','praxisbedarf') NOT NULL,
       inhalt TEXT NOT NULL,
+      gruppe_id VARCHAR(36) NULL,
+      status ENUM('entwurf','finalisiert') NOT NULL DEFAULT 'finalisiert',
+      aktuelle_version INT NOT NULL DEFAULT 1,
+      finalized_at TIMESTAMP NULL,
       document_id BIGINT UNSIGNED NULL,
       created_by BIGINT UNSIGNED NULL,
       created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       INDEX rezepte_patient_idx (patient_id),
+      INDEX rezepte_gruppe_idx (gruppe_id),
       CONSTRAINT rezepte_patient_fk FOREIGN KEY (patient_id) REFERENCES customers(id) ON DELETE CASCADE,
       CONSTRAINT rezepte_document_fk FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE SET NULL,
       CONSTRAINT rezepte_user_fk FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
@@ -988,11 +1002,30 @@ const NEUE_TABELLEN_2: { tabelle: string; ddl: string }[] = [
       UNIQUE INDEX kontakte_email_uniq (email)
     )`,
   },
+  // Rezept-/Attest-Versionen (1.30.0)
+  {
+    tabelle: "rezept_versionen",
+    ddl: `CREATE TABLE IF NOT EXISTS rezept_versionen (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      rezept_id BIGINT UNSIGNED NOT NULL,
+      version INT NOT NULL,
+      inhalt TEXT NOT NULL,
+      document_id BIGINT UNSIGNED NOT NULL,
+      created_by BIGINT UNSIGNED NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE INDEX rezept_version_eindeutig (rezept_id, version),
+      INDEX rezept_version_dokument_idx (document_id),
+      CONSTRAINT rv_rezept_fk FOREIGN KEY (rezept_id) REFERENCES rezepte(id) ON DELETE CASCADE,
+      CONSTRAINT rv_dokument_fk FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+      CONSTRAINT rv_user_fk FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    )`,
+  },
 ];
 
 const NEUE_INDIZES: { tabelle: string; index: string; ddl: string }[] = [
   { tabelle: "users", index: "users_username_unique", ddl: "ALTER TABLE users ADD UNIQUE INDEX users_username_unique (username)" },
   { tabelle: "customers", index: "customers_patienten_nr_unique", ddl: "ALTER TABLE customers ADD UNIQUE INDEX customers_patienten_nr_unique (patienten_nr)" },
+  { tabelle: "rezepte", index: "rezepte_gruppe_idx", ddl: "ALTER TABLE rezepte ADD INDEX rezepte_gruppe_idx (gruppe_id)" },
 ];
 
 // Spalten-Aenderungen (Enum-Erweiterungen, idempotent per information_schema)
@@ -1083,6 +1116,59 @@ const NACHSCHUB: { name: string; ddl: string }[] = [
       ) x ON e.id = x.id
       SET e.reihenfolge = x.rn
       WHERE e.reihenfolge = 0`,
+  },
+  // Rezept-Editor (1.30.0): Bestand = finalisierte Version 1
+  {
+    name: "rezepte-finalized-at-backfill",
+    ddl: "UPDATE rezepte SET finalized_at = created_at WHERE status = 'finalisiert' AND finalized_at IS NULL",
+  },
+  {
+    name: "rezepte-versionen-backfill",
+    ddl: `INSERT IGNORE INTO rezept_versionen (rezept_id, version, inhalt, document_id, created_by, created_at)
+      SELECT id, 1, inhalt, document_id, created_by, created_at FROM rezepte WHERE document_id IS NOT NULL`,
+  },
+  {
+    name: "qes-rezept-version-backfill",
+    ddl: "UPDATE qes_signierungen SET rezept_version = 1 WHERE rezept_version IS NULL",
+  },
+  {
+    // AU-Paare aus 1.16.x: nur inhaltlich identische Exemplare im selben
+    // Erstellungsfenster koppeln (ausfertigung wird vom Vergleich ausgenommen).
+    name: "rezepte-au-paar-backfill",
+    ddl: `UPDATE rezepte a
+      JOIN rezepte b ON a.patient_id = b.patient_id
+        AND a.id < b.id
+        AND a.typ = 'attest' AND b.typ = 'attest'
+        AND JSON_UNQUOTE(JSON_EXTRACT(a.inhalt, '$.art')) = 'krankschreibung'
+        AND JSON_UNQUOTE(JSON_EXTRACT(b.inhalt, '$.art')) = 'krankschreibung'
+        AND JSON_UNQUOTE(JSON_EXTRACT(a.inhalt, '$.ausfertigung')) = 'arbeitgeber'
+        AND JSON_UNQUOTE(JSON_EXTRACT(b.inhalt, '$.ausfertigung')) = 'krankenkasse'
+        AND JSON_REMOVE(a.inhalt, '$.ausfertigung') = JSON_REMOVE(b.inhalt, '$.ausfertigung')
+        AND ABS(TIMESTAMPDIFF(SECOND, a.created_at, b.created_at)) <= 5
+      SET a.gruppe_id = CONCAT('AU-', a.id), b.gruppe_id = CONCAT('AU-', a.id)
+      WHERE a.gruppe_id IS NULL AND b.gruppe_id IS NULL`,
+  },
+  {
+    // Datenschutz auch im gespeicherten JSON: Diagnose nur im Kassenexemplar.
+    name: "rezepte-au-arbeitgeber-ohne-icd",
+    ddl: `UPDATE rezepte
+      SET inhalt = JSON_REMOVE(JSON_SET(inhalt, '$.diagnoseAusweisen', false), '$.icdCodes')
+      WHERE typ = 'attest'
+        AND JSON_UNQUOTE(JSON_EXTRACT(inhalt, '$.art')) = 'krankschreibung'
+        AND JSON_UNQUOTE(JSON_EXTRACT(inhalt, '$.ausfertigung')) = 'arbeitgeber'
+        AND (JSON_CONTAINS_PATH(inhalt, 'one', '$.icdCodes')
+          OR JSON_UNQUOTE(JSON_EXTRACT(inhalt, '$.diagnoseAusweisen')) = 'true')`,
+  },
+  {
+    name: "rezept-versionen-au-arbeitgeber-ohne-icd",
+    ddl: `UPDATE rezept_versionen v
+      JOIN rezepte r ON r.id = v.rezept_id
+      SET v.inhalt = JSON_REMOVE(JSON_SET(v.inhalt, '$.diagnoseAusweisen', false), '$.icdCodes')
+      WHERE r.typ = 'attest'
+        AND JSON_UNQUOTE(JSON_EXTRACT(r.inhalt, '$.art')) = 'krankschreibung'
+        AND JSON_UNQUOTE(JSON_EXTRACT(r.inhalt, '$.ausfertigung')) = 'arbeitgeber'
+        AND (JSON_CONTAINS_PATH(v.inhalt, 'one', '$.icdCodes')
+          OR JSON_UNQUOTE(JSON_EXTRACT(v.inhalt, '$.diagnoseAusweisen')) = 'true')`,
   },
 ];
 

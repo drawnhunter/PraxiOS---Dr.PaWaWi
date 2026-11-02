@@ -204,9 +204,9 @@ export const timelineEventsRelations = relations(timelineEvents, ({ one }) => ({
 }));
 
 // ── PraxiOS: Privat-Rezepte & Atteste ───────────────────────────────────────
-import { rezepte } from "./schema";
+import { qesSignierungen, rezepte, rezeptVersionen } from "./schema";
 
-export const rezepteRelations = relations(rezepte, ({ one }) => ({
+export const rezepteRelations = relations(rezepte, ({ one, many }) => ({
   patient: one(customers, {
     fields: [rezepte.patientId],
     references: [customers.id],
@@ -218,6 +218,22 @@ export const rezepteRelations = relations(rezepte, ({ one }) => ({
   ersteller: one(users, {
     fields: [rezepte.createdBy],
     references: [users.id],
+  }),
+  versionen: many(rezeptVersionen),
+  qesSignierungen: many(qesSignierungen),
+}));
+
+export const rezeptVersionenRelations = relations(rezeptVersionen, ({ one }) => ({
+  rezept: one(rezepte, { fields: [rezeptVersionen.rezeptId], references: [rezepte.id] }),
+  dokument: one(documents, { fields: [rezeptVersionen.documentId], references: [documents.id] }),
+  ersteller: one(users, { fields: [rezeptVersionen.createdBy], references: [users.id] }),
+}));
+
+export const qesSignierungenRelations = relations(qesSignierungen, ({ one }) => ({
+  rezept: one(rezepte, { fields: [qesSignierungen.rezeptId], references: [rezepte.id] }),
+  signiertesDokument: one(documents, {
+    fields: [qesSignierungen.signiertesDokumentId],
+    references: [documents.id],
   }),
 }));
 

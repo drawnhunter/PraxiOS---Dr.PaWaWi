@@ -53,6 +53,8 @@ export interface RezeptPdfInput {
   datum: string;
   /** Papierformat: a5 (Standard, Rezeptpapier) oder a4. */
   format?: "a5" | "a4";
+  /** Deutliches ENTWURF-Wasserzeichen für ungespeicherte Vorschauen und Entwürfe. */
+  entwurf?: boolean;
 }
 
 function wasserzeichenName(name: string): string {
@@ -345,6 +347,21 @@ export async function renderRezeptPdf(input: RezeptPdfInput): Promise<Buffer> {
     .fontSize(7)
     .fillColor(GRAU)
     .text("Unterschrift Arzt/Ärztin", sigX, sigY + 36, { width: 170, align: "center" });
+
+  if (input.entwurf) {
+    doc.save()
+      .rotate(-38, { origin: [PAGE_W / 2, PAGE_H / 2] })
+      .font("Bold")
+      .fontSize(PAGE_W > 500 ? 64 : 44)
+      .fillColor("#991b1b")
+      .fillOpacity(0.12)
+      .text("ENTWURF", -PAGE_W / 2, PAGE_H / 2 - 28, {
+        width: PAGE_W * 2,
+        align: "center",
+        lineBreak: false,
+      })
+      .restore();
+  }
 
   doc.end();
   return fertig;

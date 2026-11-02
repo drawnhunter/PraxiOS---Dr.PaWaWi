@@ -46,6 +46,8 @@ export interface AuPdfInput {
   signaturBild?: string | null;
   /** Ausstellungsdatum TT.MM.JJJJ. */
   datum: string;
+  /** Deutliches ENTWURF-Wasserzeichen für ungespeicherte Vorschauen und Entwürfe. */
+  entwurf?: boolean;
 }
 
 /** Checkbox: Kästchen + (Kreuz) + Label. Gibt die Breite zurück. */
@@ -341,6 +343,21 @@ export async function renderAuPdf(input: AuPdfInput): Promise<Buffer> {
     .text("Dokumentenversion 1.0.2 · Dokumententyp e010 (Layout angelehnt an Muster 1b)", M, fussY);
   doc.text(`${praxis.ort}, den ${datum}`, M, fussY + 12);
   doc.text("Erstellt mit Dr.PaWaWi (PraxiOS)", M + W - 160, fussY, { width: 160, align: "right" });
+
+  if (input.entwurf) {
+    doc.save()
+      .rotate(-38, { origin: [W_SEITE / 2, H_SEITE / 2] })
+      .font("Bold")
+      .fontSize(64)
+      .fillColor("#991b1b")
+      .fillOpacity(0.12)
+      .text("ENTWURF", -W_SEITE / 2, H_SEITE / 2 - 28, {
+        width: W_SEITE * 2,
+        align: "center",
+        lineBreak: false,
+      })
+      .restore();
+  }
 
   doc.end();
   return fertig;
