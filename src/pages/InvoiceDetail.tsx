@@ -908,6 +908,7 @@ export default function InvoiceDetail() {
                             )
                           }
                           placeholder="Bezeichnung (Katalog-Vorschläge beim Tippen)"
+                          defaults={{ einheit: it.einheit, preisNetto: it.einzelpreis || "0", ustSatz: it.ustSatz, beschreibung: it.beschreibung }}
                         />
                         <Textarea
                           value={it.beschreibung}

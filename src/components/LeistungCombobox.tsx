@@ -10,6 +10,7 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Check, ChevronDown } from "lucide-react";
+import { ArtikelSpeicherVorschlag } from "@/components/ArtikelSpeicherVorschlag";
 
 export interface LeistungOption {
   id: number;
@@ -160,6 +161,18 @@ export function LeistungCombobox({
                     ))}
                 </CommandGroup>
               ))}
+              {suche.trim().length >= 2 && <div className="border-t border-neutral-100 p-1">
+                <ArtikelSpeicherVorschlag
+                  produkte={leistungen}
+                  name={suche}
+                  onSaved={(p) => {
+                    onAuswahl(String(p.id));
+                    onFreitext(p.name);
+                    setOffen(false);
+                    setSuche("");
+                  }}
+                />
+              </div>}
             </CommandList>
           </Command>
         </PopoverContent>

@@ -1,5 +1,19 @@
 # Changelog — PraxiOS
 
+## [1.31.0] — 2026-11-12 — Artikel direkt aus Belegen in den Produktstamm übernehmen
+
+### Neu
+- **Katalog-Erkennung in allen Artikel-Eingaben**: Rechnungen, Angebote, Bestellungen, Lieferscheine, Kostenvoranschläge, Privatrezepte/Praxisbedarf und Therapieplan-Leistungen
+- **„Neu im Katalog speichern“** erscheint nur bei echtem Neuheitsbegriff; kleines Review-Fenster mit Name, Einheit, Nettopreis, USt und Kategorie — kein stilles Auto-Speichern
+- **Normalisierte Erkennung** von Schreibweise, Umlauten, Leerzeichen und Satzzeichen; gespeicherte Alternativnamen (`import_namen`) werden ebenfalls berücksichtigt
+- **Duplikatschutz doppelt abgesichert**: tRPC `products.create` darf aktive Treffer mit `vorhanden:true` zurückgeben; Agent-API `POST /produkte` meldet weiterhin 409 mit vorhandener ID — in beiden Fällen entsteht keine Dublette
+- Kontextuelle Standardwerte aus der aktuellen Position (Einheit, Preis, USt, Beschreibung)
+
+### Tests
+- Neue Matching-Tests für Hauptnamen, Aliase, Umlaute/Satzzeichen, Leerzeichen und Negativfälle
+
+---
+
 ## [1.30.0] — 2026-11-02 — Rezepte & Atteste: Register, Entwürfe, Versionen und QES-Sperren
 
 ### Neu

@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { ArrowLeft, Plus, Trash2, Send, PackageCheck, Package } from "lucide-react";
 import { PdfButton } from "@/components/PdfButton";
+import { ArtikelSpeicherVorschlag } from "@/components/ArtikelSpeicherVorschlag";
 
 interface EditItem {
   bezeichnung: string;
@@ -398,6 +399,12 @@ export default function PurchaseOrderDetail() {
                             )
                           }
                           placeholder="Bezeichnung"
+                        />
+                        <ArtikelSpeicherVorschlag
+                          produkte={produkte.data ?? []}
+                          name={it.bezeichnung}
+                          defaults={{ einheit: it.einheit, preisNetto: it.einzelpreis || "0", ustSatz: it.ustSatz, beschreibung: it.beschreibung }}
+                          onSaved={(p) => setItems(items.map((x, xi) => xi === i ? { ...x, bezeichnung: p.name, einheit: p.einheit ?? x.einheit, einzelpreis: p.preisNetto ? Number(p.preisNetto).toFixed(2) : x.einzelpreis, ustSatz: p.ustSatz ?? x.ustSatz } : x))}
                         />
                         <Textarea
                           value={it.beschreibung}

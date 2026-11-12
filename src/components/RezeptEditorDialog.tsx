@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Eye, Loader2, Lock, Plus, Save, Trash2 } from "lucide-react";
 import { RezeptPdfDialog, type RezeptPdfDatei } from "@/components/RezeptPdfVorschau";
+import { ArtikelSpeicherVorschlag } from "@/components/ArtikelSpeicherVorschlag";
 
 interface MedZeile {
   name: string;
@@ -396,6 +397,12 @@ export function RezeptEditorDialog({
                         <div className="sm:col-span-2">
                           <Label>Medikament / Wirkstoff *</Label>
                           <Input list="rezept-editor-medikamente" value={m.name} onChange={(e) => setMed(i, "name", e.target.value)} />
+                          <ArtikelSpeicherVorschlag
+                            produkte={produkte.data ?? []}
+                            name={m.name}
+                            defaults={{ ustSatz: 0 }}
+                            onSaved={(p) => setMed(i, "name", p.name)}
+                          />
                         </div>
                         <div>
                           <Label>Stärke</Label>

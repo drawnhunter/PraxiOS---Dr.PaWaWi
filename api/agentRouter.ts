@@ -19,6 +19,7 @@ import { naechstePatientenNr } from "./lib/patientenNr";
 import { APP_VERSION } from "./lib/version";
 import { computeTotals, centToDecimal } from "./queries/invoicing";
 import { besterTreffer } from "@contracts/fuzzy";
+import { findeArtikelNachName } from "@contracts/artikel";
 import { repariereText } from "./lib/textFix";
 
 const app = new Hono<{ Variables: { agentToken: { freigabeEmpfaenger?: string | null } } }>();
@@ -2628,11 +2629,9 @@ const produktAnlegenHandler = async (c: Context) => {
   }
   const ustSatz = body.ustSatz !== undefined ? Number(body.ustSatz) : 19;
   if (![0, 7, 19].includes(ustSatz)) return c.json({ fehler: "ustSatz muss 0, 7 oder 19 sein." }, 400);
-  // Dubletten-Schutz: gleicher Name (case-insensitiv)
-  const vorhanden = await db.query.products.findFirst({
-    where: (p, { eq: e }) => e(p.name, name),
-  });
-  const treffer = vorhanden && vorhanden.name.toLowerCase() === name.toLowerCase() ? vorhanden : null;
+  // Dubletten-Schutz: Hauptname + Alternativschreibweisen, normalisiert.
+  const alleProdukte = await db.query.products.findMany();
+  const treffer = findeArtikelNachName(alleProdukte, name);
   if (treffer) {
     return c.json({
       ok: false,

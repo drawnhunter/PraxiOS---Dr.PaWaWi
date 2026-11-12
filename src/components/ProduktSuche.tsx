@@ -4,6 +4,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Button } from "@/components/ui/button";
 import { PackageSearch } from "lucide-react";
 import { fuzzyScore } from "@contracts/fuzzy";
+import { ArtikelSpeicherVorschlag, type ArtikelDefaults } from "@/components/ArtikelSpeicherVorschlag";
 
 export interface ProduktKurz {
   id: number;
@@ -14,6 +15,7 @@ export interface ProduktKurz {
   artikelnummer?: string | null;
   barcode?: string | null;
   beschreibung?: string | null;
+  importNamen?: string | null;
 }
 
 export function sucheProdukte<T extends ProduktKurz>(produkte: T[], query: string, max = 12): T[] {
@@ -88,6 +90,15 @@ export function ProduktPicker({
             </button>
           ))}
         </div>
+        <ArtikelSpeicherVorschlag
+          produkte={produkte}
+          name={suche}
+          onSaved={(p) => {
+            onPick(p);
+            setOffen(false);
+            setSuche("");
+          }}
+        />
       </PopoverContent>
     </Popover>
   );
@@ -100,12 +111,14 @@ export function ProduktComboInput({
   onChange,
   onUebernehmen,
   placeholder,
+  defaults,
 }: {
   produkte: ProduktKurz[];
   value: string;
   onChange: (v: string) => void;
   onUebernehmen: (p: ProduktKurz) => void;
   placeholder?: string;
+  defaults?: ArtikelDefaults;
 }) {
   const [fokus, setFokus] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -123,8 +136,8 @@ export function ProduktComboInput({
         onBlur={() => setTimeout(() => setFokus(false), 150)}
         placeholder={placeholder}
       />
-      {treffer.length > 0 && (
-        <div className="absolute z-30 mt-1 w-full min-w-64 rounded-md border border-neutral-200 bg-white shadow-lg">
+      {(treffer.length > 0 || value.trim().length >= 2) && (
+        <div className="absolute z-30 mt-1 w-full min-w-64 rounded-md border border-neutral-200 bg-white p-1 shadow-lg">
           {treffer.map((p) => (
             <button
               key={p.id}
@@ -139,6 +152,7 @@ export function ProduktComboInput({
               <span className="shrink-0 text-xs tabular-nums text-neutral-500">{geldKurz(p.preisNetto)}</span>
             </button>
           ))}
+          <ArtikelSpeicherVorschlag produkte={produkte} name={value} defaults={defaults} onSaved={onUebernehmen} />
         </div>
       )}
     </div>

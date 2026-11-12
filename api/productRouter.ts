@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
+import { findeArtikelNachName } from "@contracts/artikel";
+import { repariereText } from "./lib/textFix";
 import {
   authedQuery,
   createRouter,
@@ -9,7 +12,7 @@ import { products, konditionen } from "@db/schema";
 import { eq, like, or, desc, and } from "drizzle-orm";
 
 const productInput = z.object({
-  name: z.string().min(1),
+  name: z.string().trim().min(1).max(255),
   beschreibung: z.string().nullable().optional(),
   einheit: z.string().min(1).default("Stück"),
   preisNetto: z.string().regex(/^\d+(\.\d{1,2})?$/, "Preis mit max. 2 Dezimalstellen"),
@@ -45,8 +48,25 @@ export const productRouter = createRouter({
   }),
 
   create: rechtQuery("abrechnung").input(productInput).mutation(async ({ input }) => {
-    const [{ id }] = await getDb().insert(products).values(input).$returningId();
-    return { id };
+    const db = getDb();
+    const name = repariereText(input.name) ?? input.name;
+    const alle = await db.query.products.findMany();
+    const treffer = findeArtikelNachName(alle, name);
+    if (treffer && !treffer.aktiv) {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message: `Artikel existiert bereits deaktiviert (#${treffer.id}): ${treffer.name}. Bitte im Produktstamm reaktivieren.`,
+      });
+    }
+    if (treffer) return { id: treffer.id, vorhanden: true as const, produkt: treffer };
+    const [{ id }] = await db.insert(products).values({
+      ...input,
+      name,
+      beschreibung: repariereText(input.beschreibung),
+      importNamen: repariereText(input.importNamen),
+    }).$returningId();
+    const produkt = await db.query.products.findFirst({ where: eq(products.id, id) });
+    return { id, vorhanden: false as const, produkt };
   }),
 
   update: rechtQuery("abrechnung")

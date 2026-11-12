@@ -15,6 +15,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { FilePlus2, Trash2, X } from "lucide-react";
+import { ArtikelSpeicherVorschlag } from "@/components/ArtikelSpeicherVorschlag";
 
 interface PosZeile {
   gruppe: string;
@@ -332,6 +333,22 @@ export function KostenplanEditorDialog({
                     <Input list="kp-vorschlaege" placeholder="Freitext oder Katalog-Vorschlag"
                       value={p.bezeichnung}
                       onChange={(e) => { setPos(i, "bezeichnung", e.target.value); produktWaehlen(i, e.target.value); }} />
+                    <ArtikelSpeicherVorschlag
+                      produkte={produkte.data ?? []}
+                      name={p.bezeichnung}
+                      defaults={{ einheit: p.einheit, preisNetto: p.einzelpreis || "0", ustSatz: p.ustSatz, beschreibung: p.beschreibung }}
+                      onSaved={(artikel) => setForm({
+                        ...form,
+                        positionen: form.positionen.map((x, j) => j === i ? {
+                          ...x,
+                          bezeichnung: artikel.name,
+                          leistungId: artikel.id,
+                          einheit: artikel.einheit ?? x.einheit,
+                          einzelpreis: artikel.preisNetto ? Number(artikel.preisNetto).toFixed(2) : x.einzelpreis,
+                          ustSatz: artikel.ustSatz ?? x.ustSatz,
+                        } : x),
+                      })}
+                    />
                   </div>
                   <div>
                     <Label className="text-xs">Menge</Label>

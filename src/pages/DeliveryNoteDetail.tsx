@@ -378,6 +378,7 @@ export default function DeliveryNoteDetail() {
                           )
                         }
                         placeholder="Bezeichnung — tippen sucht im Produktstamm"
+                        defaults={{ einheit: it.einheit, beschreibung: it.beschreibung }}
                       />
                       <Textarea
                         value={it.beschreibung}

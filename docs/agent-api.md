@@ -1,7 +1,7 @@
 # Dr.PaWaWi Agent-API — Leitfaden (kanonisch)
 
 **Für externe Agenten (Kimi Claw u. a.).** Diese Datei ist die Referenz —
-gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.30.0**.
+gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.31.0**.
 
 **Pflicht-Regel (alex' Auftrag #182):** Diese Datei wird **bei jedem Release
 mitgepflegt** — jede neue/geänderte Route landet hier UND als Versionshinweis
@@ -17,9 +17,9 @@ GET /api/agent/status
 Authorization: Bearer ax_…
 ```
 
-Antwort: `{ ok: true, produkt: "pawawi", version: "1.30.0", autonomie: "vorschlag" }`.
+Antwort: `{ ok: true, produkt: "pawawi", version: "1.31.0", autonomie: "vorschlag" }`.
 **Immer zuerst aufrufen** — die Versionsangabe sagt dir, welche Endpunkte
-verfügbar sind (diese Doku = v1.30.0). Gibt die Instanz eine ältere Version,
+verfügbar sind (diese Doku = v1.31.0). Gibt die Instanz eine ältere Version,
 gelten nicht alle Endpunkte dieser Liste.
 
 ## 2. Authentifizierung
@@ -66,7 +66,7 @@ E-Mail-Adressen kommen domänen-maskiert. **Klartext nur dort, wo es der
 Auftrag braucht** (z. B. PDF-Erzeugung für den konkreten Patienten). Bank-
 Gegenstellen: bekannte Partner als Synonym, unbekannte maskiert.
 
-## 6. Endpunkt-Katalog (v1.30.0)
+## 6. Endpunkt-Katalog (v1.31.0)
 
 Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 
@@ -96,8 +96,8 @@ Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 |---|---|---|
 | GET | `/therapieplaene` | Liste (`?patientId=`, `?status=`) |
 | GET | `/therapieplan/:id` | Plan + Einträge lesen |
-| GET | `/therapieplan/:id/pdf` | **Patienten-PDF** (1.30.0): Tageskarten mit farbigen Status-Badges; `{ok, dateiname, base64, mime}` |
-| GET | `/therapieplan/:id/xlsx` | **Excel-Rohdaten** (1.30.0): Blatt „Plan“ (Metadaten) + „Einträge“ (alle Einträge, echte Excel-Datumswerte); `{ok, dateiname, base64, mime}` |
+| GET | `/therapieplan/:id/pdf` | **Patienten-PDF** (1.29.0): Tageskarten mit farbigen Status-Badges; `{ok, dateiname, base64, mime}` |
+| GET | `/therapieplan/:id/xlsx` | **Excel-Rohdaten** (1.29.0): Blatt „Plan“ (Metadaten) + „Einträge“ (alle Einträge, echte Excel-Datumswerte); `{ok, dateiname, base64, mime}` |
 | POST | `/therapieplan` (= `/therapieplan-entwurf`) | Plan anlegen `{patientId, titel, vonDatum, bisDatum, eintraege[]}` |
 | POST | `/therapieplan/:id/eintraege` | Einträge füllen — `{eintraege:[…]}`, Einzel-Felder **oder rohes Array** `[{…}]` (1.24.0) |
 | PUT | `/therapieplan/:id/eintraege/:eintragId` | Eintrag ändern (stattgefundene Einträge sind gesperrt) |
@@ -113,6 +113,13 @@ Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 | POST | `/produkte` (≡ `/leistungen`) | Produkt anlegen (Dubletten-Schutz per Name → 409) |
 | PUT/PATCH | `/produkt/:id` (≡ `/leistungen/:id`) | Produkt ändern (beide Methoden, beide Pfade) |
 | DELETE | `/produkt/:id` (≡ `/leistungen/:id`) | GoBD-sicher: deaktiviert statt gelöscht, wenn referenziert |
+
+**Duplikaterkennung (1.31.0):** Beim Anlegen werden Haupt- und Aliasnamen
+(`importNamen`) normalisiert verglichen — Groß-/Kleinschreibung, Umlaute,
+Leerzeichen und Satzzeichen. Es entsteht keine Dublette: `POST /produkte` meldet
+bei einem aktiven Treffer weiterhin **409** mit dessen ID; deaktivierte Treffer
+müssen zuerst reaktiviert werden. Die UI-interne tRPC-Anlage darf den aktiven
+Treffer dagegen direkt mit `vorhanden: true` zurückgeben.
 
 ### Rechnungen / Vorkasse / Gutschriften
 | Methode | Pfad | Zweck |

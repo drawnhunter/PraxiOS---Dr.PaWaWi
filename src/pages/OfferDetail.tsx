@@ -13,6 +13,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { ProduktPicker } from "@/components/ProduktSuche";
+import { ArtikelSpeicherVorschlag } from "@/components/ArtikelSpeicherVorschlag";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
@@ -557,6 +558,12 @@ export default function OfferDetail() {
                             )
                           }
                           placeholder="Bezeichnung"
+                        />
+                        <ArtikelSpeicherVorschlag
+                          produkte={produkte.data ?? []}
+                          name={it.bezeichnung}
+                          defaults={{ einheit: it.einheit, preisNetto: it.einzelpreis || "0", ustSatz: it.ustSatz, beschreibung: it.beschreibung }}
+                          onSaved={(p) => setItems(items.map((x, xi) => xi === i ? { ...x, bezeichnung: p.name, einheit: p.einheit ?? x.einheit, einzelpreis: p.preisNetto ? Number(p.preisNetto).toFixed(2) : x.einzelpreis, ustSatz: p.ustSatz ?? x.ustSatz } : x))}
                         />
                         <Textarea
                           value={it.beschreibung}
