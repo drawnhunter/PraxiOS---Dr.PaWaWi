@@ -1,5 +1,14 @@
 # Changelog — PraxiOS
 
+## [1.31.1] — 2026-11-27 — Hotfix: Entwurf-Queue beim Boot starten
+
+### Behoben
+- **`starteEntwurfQueue()` wird jetzt beim Boot direkt nach dem IMAP-Dienst gestartet.** Ohne diesen Aufruf konnten „Später senden“ und Undo-Send dauerhaft im Ausgang liegen bleiben.
+- Regressionstests decken den Boot-Aufruf und die Verarbeitung eines fälligen Ausgang-Entwurfs nach 15 Sekunden ab.
+- ReWaWi #241 ist seit v1.22.5/1.22.6 bereits erledigt; keine doppelte Entwicklung dort. Die übrige Mail-Synchronisation folgt mit #236.
+
+---
+
 ## [1.31.0] — 2026-11-12 — Artikel direkt aus Belegen in den Produktstamm übernehmen
 
 ### Neu

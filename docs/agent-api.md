@@ -1,7 +1,7 @@
 # Dr.PaWaWi Agent-API — Leitfaden (kanonisch)
 
 **Für externe Agenten (Kimi Claw u. a.).** Diese Datei ist die Referenz —
-gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.31.0**.
+gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.31.1**.
 
 **Pflicht-Regel (alex' Auftrag #182):** Diese Datei wird **bei jedem Release
 mitgepflegt** — jede neue/geänderte Route landet hier UND als Versionshinweis
@@ -17,9 +17,9 @@ GET /api/agent/status
 Authorization: Bearer ax_…
 ```
 
-Antwort: `{ ok: true, produkt: "pawawi", version: "1.31.0", autonomie: "vorschlag" }`.
+Antwort: `{ ok: true, produkt: "pawawi", version: "1.31.1", autonomie: "vorschlag" }`.
 **Immer zuerst aufrufen** — die Versionsangabe sagt dir, welche Endpunkte
-verfügbar sind (diese Doku = v1.31.0). Gibt die Instanz eine ältere Version,
+verfügbar sind (diese Doku = v1.31.1). Gibt die Instanz eine ältere Version,
 gelten nicht alle Endpunkte dieser Liste.
 
 ## 2. Authentifizierung
@@ -66,7 +66,7 @@ E-Mail-Adressen kommen domänen-maskiert. **Klartext nur dort, wo es der
 Auftrag braucht** (z. B. PDF-Erzeugung für den konkreten Patienten). Bank-
 Gegenstellen: bekannte Partner als Synonym, unbekannte maskiert.
 
-## 6. Endpunkt-Katalog (v1.31.0)
+## 6. Endpunkt-Katalog (v1.31.1)
 
 Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 
