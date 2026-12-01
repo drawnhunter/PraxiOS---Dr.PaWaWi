@@ -13,6 +13,7 @@ export async function sendeEntwurf(id: number): Promise<{ ok: boolean; fehler?: 
     where: and(eq(mailEntwuerfe.id, id), isNull(mailEntwuerfe.geloeschtAm)),
   });
   if (!e) return { ok: false, fehler: "Entwurf nicht gefunden oder bereits gelöscht." };
+  if (e.status === "gesendet") return { ok: false, fehler: "Entwurf wurde bereits versendet." };
   const empfaenger = (e.empfaenger ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   if (empfaenger.length === 0) {
     await db.update(mailEntwuerfe).set({ versandFehler: "Kein Empfänger angegeben." }).where(eq(mailEntwuerfe.id, id));

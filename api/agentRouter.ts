@@ -2171,12 +2171,78 @@ app.get("/mail-entwuerfe", async (c) => {
   });
 });
 
+/** Entwurf korrigieren (#247, Merge wie ReWaWi): nur übergebene Felder ändern. */
+app.patch("/mail-entwurf/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isSafeInteger(id) || id <= 0) return c.json({ ok: false, fehler: "Ungültige Entwurfs-ID." }, 400);
+  const body = await bodyLesen(c);
+  const { mailEntwuerfe } = await import("@db/schema");
+  const db = getDb();
+  const e = await db.query.mailEntwuerfe.findFirst({ where: eq(mailEntwuerfe.id, id) });
+  if (!e) return c.json({ ok: false, fehler: "Entwurf nicht gefunden." }, 404);
+  if (e.geloeschtAm) return c.json({ ok: false, fehler: "Der Entwurf liegt im Papierkorb — zuerst wiederherstellen." }, 409);
+  if (e.status === "gesendet") return c.json({ ok: false, fehler: "Versendete Entwürfe sind nicht mehr bearbeitbar." }, 409);
+
+  const patch: Record<string, unknown> = {};
+  for (const feld of ["empfaenger", "cc", "bcc", "betreff", "text"] as const) {
+    if (body[feld] === undefined) continue;
+    const wert = Array.isArray(body[feld])
+      ? body[feld].map(String).join(", ")
+      : String(body[feld] ?? "");
+    patch[feld] = repariereText(wert) ?? wert;
+  }
+  // html ist als Schreib-Alias erlaubt, text hat Vorrang.
+  if (body.text === undefined && body.html !== undefined) {
+    const wert = String(body.html ?? "");
+    patch.text = repariereText(wert) ?? wert;
+  }
+  if (body.kontoId !== undefined) {
+    const kontoId = body.kontoId === null || body.kontoId === "" ? null : Number(body.kontoId);
+    if (kontoId !== null && (!Number.isSafeInteger(kontoId) || kontoId <= 0)) {
+      return c.json({ ok: false, fehler: "kontoId muss eine positive Zahl oder null sein." }, 400);
+    }
+    if (kontoId !== null) {
+      const { emailKonten } = await import("@db/schema");
+      const konto = await db.query.emailKonten.findFirst({ where: eq(emailKonten.id, kontoId), columns: { id: true } });
+      if (!konto) return c.json({ ok: false, fehler: `Mail-Konto #${kontoId} nicht gefunden.` }, 400);
+    }
+    patch.kontoId = kontoId;
+  }
+  if (Array.isArray(body.anhaenge)) {
+    // Wie ReWaWi: das Array ersetzt die Anhangsliste; zum Ergänzen wird die
+    // bisherige Liste plus neuer Anhang gesendet. [] räumt die Anhänge ab.
+    const liste = (body.anhaenge as { dateiname?: unknown; base64?: unknown; mime?: unknown }[])
+      .filter((a) => a?.dateiname && a?.base64)
+      .map((a) => ({
+        dateiname: String(a.dateiname).slice(0, 255),
+        base64: String(a.base64),
+        mime: String(a.mime ?? "application/octet-stream").slice(0, 100),
+      }));
+    patch.anhaenge = liste.length > 0 ? JSON.stringify(liste) : null;
+  }
+  if (Object.keys(patch).length === 0) {
+    return c.json({ ok: false, fehler: "Nichts zu ändern — Felder: empfaenger, cc, bcc, betreff, text/html, kontoId, anhaenge." }, 400);
+  }
+  await db.update(mailEntwuerfe).set(patch).where(eq(mailEntwuerfe.id, id));
+  await audit("mail_entwurf_korrigiert", { id, felder: Object.keys(patch) });
+  return c.json({ ok: true, id, aktualisiert: Object.keys(patch) });
+});
+
 app.delete("/mail-entwurf/:id", async (c) => {
   const { mailEntwuerfe } = await import("@db/schema");
   const id = Number(c.req.param("id"));
-  await getDb().delete(mailEntwuerfe).where(eq(mailEntwuerfe.id, id));
-  await audit("mail_entwurf_verworfen", { id });
-  return c.json({ ok: true, verworfen: id });
+  await getDb().update(mailEntwuerfe).set({ geloeschtAm: new Date() }).where(eq(mailEntwuerfe.id, id));
+  await audit("mail_entwurf_verworfen", { id, modus: "papierkorb" });
+  return c.json({ ok: true, verworfen: id, papierkorb: true });
+});
+
+/** Entwurf aus dem Papierkorb zurückholen. */
+app.post("/mail-entwurf/:id/wiederherstellen", async (c) => {
+  const { mailEntwuerfe } = await import("@db/schema");
+  const id = Number(c.req.param("id"));
+  await getDb().update(mailEntwuerfe).set({ geloeschtAm: null }).where(eq(mailEntwuerfe.id, id));
+  await audit("mail_entwurf_wiederhergestellt", { id });
+  return c.json({ ok: true, id });
 });
 
 /** Entwurf direkt senden (Gate: vollautomatik ODER Token-Freigabeliste deckt alle Empfänger). */
@@ -2186,30 +2252,18 @@ app.post("/mail-entwurf/:id/senden", async (c) => {
   const db = getDb();
   const e = await db.query.mailEntwuerfe.findFirst({ where: eq(mailEntwuerfe.id, id) });
   if (!e) return c.json({ ok: false, fehler: "Entwurf nicht gefunden." }, 404);
+  if (e.status === "gesendet") return c.json({ ok: false, fehler: "Entwurf wurde bereits versendet." }, 409);
   const empfaenger = (e.empfaenger ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   if (empfaenger.length === 0) return c.json({ ok: false, fehler: "Entwurf hat keine Empfänger." }, 400);
   const erlaubnis = await versandErlaubt(c, empfaenger);
   if (!erlaubnis.ok) {
     return c.json({ ok: false, fehler: "Direktversand gesperrt (weder vollautomatik noch Freigabeliste). Der Entwurf bleibt für den Mensch-Review-Weg in der UI." }, 403);
   }
-  const { versendeMail } = await import("./lib/mailVersand");
-  const text = e.text ?? "";
-  const r = await versendeMail({
-    kontoId: e.kontoId ?? undefined,
-    empfaenger,
-    cc: e.cc ? e.cc.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
-    bcc: e.bcc ? e.bcc.split(",").map((x) => x.trim()).filter(Boolean) : undefined,
-    betreff: e.betreff ?? "(kein Betreff)",
-    text: text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || text,
-    html: text.startsWith("<") ? text : undefined,
-    anhaenge: e.anhaenge ? (JSON.parse(e.anhaenge) as { dateiname: string; base64: string; mime: string }[]) : undefined,
-    inReplyTo: e.inReplyTo ?? null,
-    mitSignatur: true,
-  });
+  const { sendeEntwurf } = await import("./lib/entwurfQueue");
+  const r = await sendeEntwurf(id);
   if (!r.ok) return c.json({ ok: false, fehler: `Versand fehlgeschlagen: ${r.fehler}` }, 502);
-  await db.delete(mailEntwuerfe).where(eq(mailEntwuerfe.id, id));
   await audit("mail_entwurf_gesendet", { id, empfaenger, via: erlaubnis.via });
-  return c.json({ ok: true, via: erlaubnis.via, gesendetAn: empfaenger });
+  return c.json({ ok: true, via: erlaubnis.via, gesendetAn: empfaenger, status: "gesendet" });
 });
 
 /** Aus einer vorhandenen Mail einen Antwort-/Weiterleiten-Entwurf bauen (Anhänge optional mitnehmen). */
@@ -2781,6 +2835,10 @@ app.post("/rechnung-aus-plan", async (c) => {
   // Grundlage wählbar (Bus #167 Nachtrag): "stattgefunden" (Standard) oder
   // "alle" — für Vorschau-Entwürfe über die ganze Woche inkl. geplanter Tage
   const grundlage = body.grundlage === "alle" ? "alle" : "stattgefunden";
+  const gruppierung = body.gruppierung ?? "leistung";
+  if (gruppierung !== "leistung" && gruppierung !== "tag") {
+    return c.json({ fehler: 'gruppierung muss "leistung" (Standard) oder "tag" sein.' }, 400);
+  }
   const eintraege = await db.query.planEntries.findMany({
     where: and(eq(planEntries.planId, planId), eq(planEntries.status, "stattgefunden")),
   });
@@ -2790,34 +2848,16 @@ app.post("/rechnung-aus-plan", async (c) => {
   if (nutzbar.length === 0) return c.json({ fehler: "Der Plan hat keine Einträge." }, 400);
 
   const katalog = new Map((await db.select().from(products)).map((p) => [p.id, p]));
-  const { repariereText } = await import("./lib/textFix");
-  // Gruppieren: je Leistung (Katalog oder Freitext) → eine Position mit Gesamt-Menge
-  const gruppen = new Map<string, { bezeichnung: string; preis: number; ustSatz: number; einheit: string; anzahl: number; mengeSum: number }>();
-  for (const e of nutzbar) {
-    const p = e.leistungId ? katalog.get(e.leistungId) : null;
-    const name = p?.name ?? e.leistungText ?? "Leistung";
-    const key = `${p?.id ?? "frei"}:${repariereText(name)}`;
-    const g = gruppen.get(key) ?? {
-      bezeichnung: repariereText(name) ?? name,
-      preis: p ? Number(p.preisNetto) : 0,
-      ustSatz: p?.ustSatz ?? 0,
-      einheit: p?.einheit ?? "Stück",
-      anzahl: 0,
-      mengeSum: 0,
-    };
-    g.anzahl += 1;
-    g.mengeSum += Number(e.menge ?? 1);
-    gruppen.set(key, g);
-  }
-  const positionen = [...gruppen.values()].map((g, i) => ({
-    position: i + 1,
-    bezeichnung: g.bezeichnung,
-    beschreibung: `Therapieplan ${plan.titel ?? planId} · ${plan.vonDatum}–${plan.bisDatum}`,
-    menge: String(g.mengeSum),
-    einheit: g.einheit,
-    einzelpreis: g.preis.toFixed(2),
-    ustSatz: g.ustSatz,
-  }));
+  const { bauePlanRechnungPositionen } = await import("./lib/planRechnung");
+  const positionen = bauePlanRechnungPositionen({
+    eintraege: nutzbar,
+    katalog,
+    planId,
+    planTitel: plan.titel,
+    vonDatum: plan.vonDatum,
+    bisDatum: plan.bisDatum,
+    gruppierung,
+  });
 
   const patient = plan.patient;
   const settings = await db.query.companySettings.findFirst({ where: eq(companySettings.id, 1) });
@@ -2864,13 +2904,14 @@ app.post("/rechnung-aus-plan", async (c) => {
       ustSatz: p.ustSatz,
     })),
   );
-  await audit("rechnung_aus_plan", { id, planId, positionen: positionen.length, brutto: centToDecimal(totals.bruttoCent) });
+  await audit("rechnung_aus_plan", { id, planId, positionen: positionen.length, brutto: centToDecimal(totals.bruttoCent), gruppierung });
   return c.json({
     ok: true,
     rechnung: { id, status: "entwurf", brutto: centToDecimal(totals.bruttoCent) },
-    positionen: positionen.map((p) => ({ bezeichnung: p.bezeichnung, menge: Number(p.menge), einzelpreis: Number(p.einzelpreis) })),
+    positionen: positionen.map((p) => ({ position: p.position, bezeichnung: p.bezeichnung, beschreibung: p.beschreibung, menge: Number(p.menge), einzelpreis: Number(p.einzelpreis) })),
     grundlage,
-    hinweis: `Entwurf angelegt (Grundlage: ${grundlage === "alle" ? "alle Einträge inkl. geplanter Tage" : "stattgefundene Einträge"}). Ein Mensch prüft und finalisiert — GoBD.`,
+    gruppierung,
+    hinweis: `Entwurf angelegt (Grundlage: ${grundlage === "alle" ? "alle Einträge inkl. geplanter Tage" : "stattgefundene Einträge"}; Gruppierung: ${gruppierung}). Ein Mensch prüft und finalisiert — GoBD.`,
   });
 });
 
@@ -4536,8 +4577,22 @@ app.notFound((c) =>
   ),
 );
 
+export function agentFehlerMeldung(err: unknown): string {
+  let aktuell = err;
+  const gesehen = new Set<unknown>();
+  while (aktuell && typeof aktuell === "object" && !gesehen.has(aktuell)) {
+    gesehen.add(aktuell);
+    const sqlMessage = (aktuell as { sqlMessage?: unknown }).sqlMessage;
+    if (typeof sqlMessage === "string" && sqlMessage.trim()) {
+      return `Datenbankfehler: ${sqlMessage.trim().slice(0, 500)}`;
+    }
+    aktuell = (aktuell as { cause?: unknown }).cause;
+  }
+  return err instanceof Error ? err.message : "Interner Fehler.";
+}
+
 app.onError((err, c) =>
-  c.json({ fehler: err instanceof Error ? err.message : "Interner Fehler." }, 500),
+  c.json({ fehler: agentFehlerMeldung(err) }, 500),
 );
 
 export default app;

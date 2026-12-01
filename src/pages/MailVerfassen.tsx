@@ -454,7 +454,7 @@ export function MailVerfassen({ start, abschlussAktion, onAktionErledigt, onZust
       {entwurfSenden.isPending && <p className="mx-3 mb-1.5 rounded-md bg-teal-50 px-3 py-1.5 text-xs text-teal-800">Wird in den Ausgang gelegt und versendet …</p>}
 
       {/* Untere Buttons: Löschen | Zurücksetzen | Entwurf speichern | Senden */}
-      <div className="flex items-center justify-between border-t border-neutral-200 px-3 py-2">
+      <div className="relative z-50 flex shrink-0 items-center justify-between border-t border-neutral-200 bg-white px-3 py-2">
         <Button variant="ghost" size="sm" className="text-red-600" onClick={entwurfVerwerfen} title={entwurfId ? "Entwurf endgültig löschen" : "Verfassen abbrechen"}>
           <Trash2 className="mr-1.5 h-4 w-4" /> Löschen
         </Button>
@@ -469,9 +469,12 @@ export function MailVerfassen({ start, abschlussAktion, onAktionErledigt, onZust
             <Save className="mr-1.5 h-4 w-4" /> {entwurfId ? "Entwurf speichern" : "Als Entwurf speichern"}
           </Button>
           <Button
+            type="button"
             size="sm"
+            className="relative min-w-28"
             disabled={!empfaenger.trim() || !betreff.trim() || entwurfSenden.isPending || entwurfSpeichern.isPending}
-            onClick={senden}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => { e.stopPropagation(); senden(); }}
           >
             <Send className="mr-1.5 h-4 w-4" /> {entwurfSenden.isPending ? "Sende …" : "Senden"}
           </Button>

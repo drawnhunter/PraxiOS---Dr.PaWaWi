@@ -1020,7 +1020,7 @@ const NEUE_TABELLEN_2: { tabelle: string; ddl: string }[] = [
       konto_id BIGINT UNSIGNED NULL,
       betreff VARCHAR(500) NULL,
       text TEXT NULL,
-      anhaenge TEXT NULL,
+      anhaenge MEDIUMTEXT NULL,
       in_reply_to VARCHAR(500) NULL,
       referenzen VARCHAR(1000) NULL,
       quelle VARCHAR(20) NOT NULL DEFAULT 'mensch',
@@ -1149,6 +1149,11 @@ const NEUE_INDIZES: { tabelle: string; index: string; ddl: string }[] = [
   { tabelle: "incoming_invoices", index: "incoming_eindeutig", ddl: "ALTER TABLE incoming_invoices ADD UNIQUE INDEX incoming_eindeutig (lieferant_name, nummer, typ)" },
 ];
 
+export function spaltenAenderungNoetig(typ: string | undefined, pruefWert: string): boolean {
+  if (!typ) return false;
+  return !typ.toLowerCase().includes(pruefWert.toLowerCase());
+}
+
 // Spalten-Aenderungen (Enum-Erweiterungen, idempotent per information_schema)
 const SPALTEN_AENDERUNGEN: { tabelle: string; spalte: string; ddl: string; pruefWert: string }[] = [
   {
@@ -1163,6 +1168,14 @@ const SPALTEN_AENDERUNGEN: { tabelle: string; spalte: string; ddl: string; pruef
     spalte: "typ",
     ddl: "ALTER TABLE post_eingang MODIFY COLUMN typ ENUM('rechnung','lieferschein','gutschrift','sonstiges') NOT NULL DEFAULT 'rechnung'",
     pruefWert: "lieferschein",
+  },
+  {
+    // #248: Mehrere Base64-PDFs sprengen TEXT (64 KiB). Die Vetter-DB wurde
+    // am 01.12.2026 bereits manuell umgestellt — mediumtext wird dann übersprungen.
+    tabelle: "mail_entwuerfe",
+    spalte: "anhaenge",
+    ddl: "ALTER TABLE mail_entwuerfe MODIFY COLUMN anhaenge MEDIUMTEXT NULL",
+    pruefWert: "mediumtext",
   },
 ];
 
@@ -1370,7 +1383,7 @@ export async function migriereFehlendeSpalten(): Promise<void> {
       ),
     )) as unknown as [{ t: string }[], unknown];
     const typ = rows[0]?.t ?? "";
-    if (typ && !typ.includes(a.pruefWert)) {
+    if (spaltenAenderungNoetig(typ, a.pruefWert)) {
       await schritt(db, a.ddl, `~ ${a.tabelle}.${a.spalte}`);
     }
   }

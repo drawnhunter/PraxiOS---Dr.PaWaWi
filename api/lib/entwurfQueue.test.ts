@@ -71,4 +71,15 @@ describe("Entwurf-Queue (Undo/Später)", () => {
     expect(db.update).toHaveBeenCalled();
     expect(db.delete).not.toHaveBeenCalled();
   });
+
+  it("versendet einen bereits gesendeten Entwurf nicht erneut", async () => {
+    db.query.mailEntwuerfe.findFirst.mockImplementation(async () => ({ ...entwurf, status: "gesendet" }));
+    const { sendeEntwurf } = await import("./entwurfQueue");
+    const { versendeMail } = await import("./mailVersand");
+    const r = await sendeEntwurf(entwurf.id);
+    expect(r.ok).toBe(false);
+    expect(r.fehler).toContain("bereits versendet");
+    expect(versendeMail).not.toHaveBeenCalled();
+    expect(db.update).not.toHaveBeenCalled();
+  });
 });

@@ -1410,7 +1410,7 @@ export const mailEntwuerfe = mysqlTable("mail_entwuerfe", {
   kontoId: bigint("konto_id", { mode: "number", unsigned: true }),
   betreff: varchar("betreff", { length: 500 }),
   text: text("text"),
-  anhaenge: text("anhaenge"), // JSON [{dateiname, base64, mime}] + Antwort-Verknüpfung
+  anhaenge: mediumtext("anhaenge"), // JSON [{dateiname, base64, mime}] + Antwort-Verknüpfung
   inReplyTo: varchar("in_reply_to", { length: 500 }),
   referenzen: varchar("referenzen", { length: 1000 }),
   quelle: varchar("quelle", { length: 20 }).notNull().default("mensch"), // mensch / agent

@@ -66,7 +66,7 @@ E-Mail-Adressen kommen domänen-maskiert. **Klartext nur dort, wo es der
 Auftrag braucht** (z. B. PDF-Erzeugung für den konkreten Patienten). Bank-
 Gegenstellen: bekannte Partner als Synonym, unbekannte maskiert.
 
-## 6. Endpunkt-Katalog (v1.32.0)
+## 6. Endpunkt-Katalog (v1.33.0)
 
 Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 
@@ -136,7 +136,7 @@ Treffer dagegen direkt mit `vorhanden: true` zurückgeben.
 | POST | `/rechnung/:id/in-rechnung-umwandeln` | Proforma → Schlussrechnung |
 | POST | `/rechnung/:id/gutschrift` | `{betrag?, grund}` — weglassen = Vollstorno (GoBD); kleiner = Teilgutschrift-Entwurf |
 | POST | `/rechnung/:id/stornieren` | Vollstorno (Legacy-Alias) |
-| POST | `/rechnung-aus-plan` | **Entwurf aus Therapieplan** (1.24.0): `{therapieplanId, grundlage?}` — grundlage `stattgefunden` (Standard) / `alle` (Vorschau ganze Woche) |
+| POST | `/rechnung-aus-plan` | **Entwurf aus Therapieplan**: `{therapieplanId, grundlage?, gruppierung?}` — grundlage `stattgefunden` (Standard) / `alle`; gruppierung `leistung` (Standard) / `tag` (eine chronologische Position je Eintrag, Datum + optionale Bemerkung) |
 | DELETE | `/rechnung/:id` (≡ `/rechnungen/:id`) | **Entwurf löschen** (1.24.1, nur Status entwurf; sonst 409 → Storno) |
 | POST | `/rechnung/:id/versenden` | Versand (Vollautomatik-Gate / Freigabeliste) |
 | GET | `/entwuerfe` / DELETE `/entwurf/:id` | Entwürfe lesen/löschen |
@@ -245,7 +245,10 @@ erreichbar. `abgelehnt` gibt das Dokument wieder frei.
 | GET | `/mails` | Liste (`?q=&ordner=&von=&bis=`) |
 | GET | `/mail/:id` | Lesen; `GET /mail/:id/anhang/:index[/text]` Anhänge |
 | POST | `/mail/entwurf` | Entwurf (KI macht vor, Mensch sendet ab) |
-| GET | `/mail-entwuerfe` / DELETE `/mail-entwurf/:id` / POST `/mail-entwurf/:id/senden` | Entwürfe verwalten/senden |
+| GET | `/mail-entwuerfe` | Entwürfe lesen |
+| PATCH | `/mail-entwurf/:id` | Entwurf mit Merge-Semantik korrigieren: `empfaenger`, `cc`, `bcc`, `betreff`, `text`/`html`, `kontoId`, `anhaenge`; nur übergebene Felder ändern sich, `anhaenge` ersetzt die Liste |
+| DELETE | `/mail-entwurf/:id` · POST `/mail-entwurf/:id/wiederherstellen` | Papierkorb / Wiederherstellen |
+| POST | `/mail-entwurf/:id/senden` | Über gemeinsame Versand-Queue senden; Erfolg hinterlässt `status:"gesendet"` statt Hartlöschung |
 | POST | `/mail/versenden` | Direktversand (Vollautomatik/Freigabeliste) |
 | POST | `/mail/:id/als-entwurf` | Weiterleitung mit Anhang-Übernahme |
 | POST | `/mail/:id/als-beleg` | Mail/Anhang als Eingangsbeleg |

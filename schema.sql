@@ -941,7 +941,7 @@ CREATE TABLE `mail_entwuerfe` (
   `konto_id` bigint unsigned DEFAULT NULL,
   `betreff` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `text` text COLLATE utf8mb4_unicode_ci,
-  `anhaenge` text COLLATE utf8mb4_unicode_ci,
+  `anhaenge` mediumtext COLLATE utf8mb4_unicode_ci,
   `in_reply_to` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `referenzen` varchar(1000) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `quelle` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'mensch',

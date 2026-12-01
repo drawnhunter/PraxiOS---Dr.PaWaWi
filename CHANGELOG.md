@@ -1,5 +1,18 @@
 # Changelog — PraxiOS
 
+## [1.33.0] — 2026-12-01 — Mail-Hotfixes und optionale Tagesabrechnung
+
+### Behoben / neu
+- **Sendebutton im Mail-Editor**: Fußzeile bleibt auf einer eigenen, nicht schrumpfenden Ebene über dem Editor; der Senden-Button besitzt eine zuverlässige eigene Klickfläche und leitet Klicks nicht mehr in den Textbereich.
+- **#247 — Entwürfe per API korrigieren**: `PATCH /mail-entwurf/:id` mit ReWaWi-kompatibler Merge-Semantik für Empfänger, CC/BCC, Betreff, Text/HTML, Konto und Anhangsliste; inklusive Papierkorb-/Gesendet-Guards, Kontoprüfung, UTF-8-Sanitisierung und Audit. Agent-Versand nutzt jetzt die gemeinsame Queue, Löschen/Wiederherstellen den Papierkorb. Bereits versendete Entwürfe werden weder am Agent-Endpunkt noch im Versandkern erneut gesendet.
+- **#248 — mehrere PDF-Anhänge**: `mail_entwuerfe.anhaenge` wird idempotent von TEXT auf MEDIUMTEXT umgestellt; Neuinstallationen und Tabellenanlage verwenden ebenfalls MEDIUMTEXT. Die am 01.12.2026 manuell korrigierte Vetter-Datenbank wird erkannt und nicht erneut alteriert. Agent-Fehler melden jetzt die konkrete DB-Ursache statt nur „Failed query“.
+- **#243 — optionale Tagesgruppierung**: `POST /rechnung-aus-plan` akzeptiert `gruppierung:"leistung"|"tag"`; Standard bleibt unverändert. Der Tagesmodus erzeugt eine chronologische Position je Plan-Eintrag mit Wochentag/Datum und optionaler Eintragsbemerkung.
+
+### Verifikation
+- TypeScript strict, 180/180 Vitest-Tests, Produktionsbuild und Boot-Check. Regressionstests für PATCH/Queue, DB-Fehlerursache, TEXT/MEDIUMTEXT-Migration sowie beide Gruppierungsmodi; zusätzlich echter Browser-Hittest und Klick auf die Mitte des Senden-Buttons.
+
+---
+
 ## [1.32.0] — 2026-12-01 — Mail, Banking, Kanzlei und Menü-Sync mit ReWaWi v1.22.6
 
 ### Mail komplett aus ReWaWi
