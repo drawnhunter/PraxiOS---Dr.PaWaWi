@@ -1,7 +1,7 @@
 import { SerienDialog } from "@/components/SerienDialog";
 import { useState } from "react";
 import { trpc } from "@/providers/trpc";
-import { geld, datum } from "@/lib/format";
+import { geld, datum, offenerRechnungsbetragUi } from "@/lib/format";
 import { STATUS_LABELS, type InvoiceStatus } from "@contracts/invoicing";
 import { useNavigate } from "react-router";
 import { Badge } from "@/components/ui/badge";
@@ -79,7 +79,7 @@ export default function Invoices() {
     const passtStatus =
       statusFilter === "ueberfaellig"
         ? r.status === "finalisiert" &&
-          Number(r.brutto) - Number(r.bezahltBetrag) > 0.004 &&
+          offenerRechnungsbetragUi(r) > 0.004 &&
           r.faelligkeitsdatum < heute
         : true;
     const passtSuche =
@@ -88,7 +88,10 @@ export default function Invoices() {
       r.kundeName.toLowerCase().includes(q.toLowerCase());
     return passtStatus && passtSuche;
   });
-  const kunden = trpc.customers.list.useQuery();
+  const ich = trpc.auth.me.useQuery();
+  const kunden = trpc.customers.list.useQuery(undefined, {
+    enabled: !(ich.data?.rechte ?? []).some((r) => r === "kanzlei" || r === "steuerberater"),
+  });
 
   const erstellen = trpc.invoices.createDraft.useMutation({
     onSuccess: (res) => {
@@ -215,7 +218,7 @@ export default function Invoices() {
             {zeilenListe.map((r) => {
               const offen =
                 r.status === "finalisiert"
-                  ? Number(r.brutto) - Number(r.bezahltBetrag)
+                  ? offenerRechnungsbetragUi(r)
                   : 0;
               const ueberfaellig = offen > 0.004 && r.faelligkeitsdatum < heute;
               return (

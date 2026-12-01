@@ -1,7 +1,7 @@
 # Dr.PaWaWi Agent-API — Leitfaden (kanonisch)
 
 **Für externe Agenten (Kimi Claw u. a.).** Diese Datei ist die Referenz —
-gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.31.1**.
+gelesen werden muss sie **vor** dem ersten Auftrag. Stand: **v1.32.0**.
 
 **Pflicht-Regel (alex' Auftrag #182):** Diese Datei wird **bei jedem Release
 mitgepflegt** — jede neue/geänderte Route landet hier UND als Versionshinweis
@@ -17,9 +17,9 @@ GET /api/agent/status
 Authorization: Bearer ax_…
 ```
 
-Antwort: `{ ok: true, produkt: "pawawi", version: "1.31.1", autonomie: "vorschlag" }`.
+Antwort: `{ ok: true, produkt: "pawawi", version: "1.32.0", autonomie: "vorschlag" }`.
 **Immer zuerst aufrufen** — die Versionsangabe sagt dir, welche Endpunkte
-verfügbar sind (diese Doku = v1.31.1). Gibt die Instanz eine ältere Version,
+verfügbar sind (diese Doku = v1.32.0). Gibt die Instanz eine ältere Version,
 gelten nicht alle Endpunkte dieser Liste.
 
 ## 2. Authentifizierung
@@ -66,7 +66,7 @@ E-Mail-Adressen kommen domänen-maskiert. **Klartext nur dort, wo es der
 Auftrag braucht** (z. B. PDF-Erzeugung für den konkreten Patienten). Bank-
 Gegenstellen: bekannte Partner als Synonym, unbekannte maskiert.
 
-## 6. Endpunkt-Katalog (v1.31.1)
+## 6. Endpunkt-Katalog (v1.32.0)
 
 Basis-Pfad: `/api/agent`. Alle Listen sind gekürzt auf 100–200 Einträge.
 
@@ -153,6 +153,62 @@ Treffer dagegen direkt mit `vorhanden: true` zurückgeben.
 | GET | `/kontostand` | Salden je Konto (bankAccountId explizit) |
 | GET | `/import-status` | Import-Status |
 
+### Kategorien & Bankregeln (1.32.0)
+| Methode | Pfad | Zweck |
+|---|---|---|
+| GET/POST | `/kategorien` | Kontierungskategorien lesen/anlegen `{name, konto?, ustSatz?, typ?}` |
+| PATCH/DELETE | `/kategorien/:id` | Kategorie ändern/löschen (Singular-Aliase `/kategorie`, `/kategorie/:id`) |
+| GET/POST/DELETE | `/kategorie-regeln`, `/kategorie-regeln/:id` | Auto-Kategorisierungsregeln (Alias `/kategorie-regel`) |
+| POST | `/bankbuchung/:id/kategorie` | Einzelne Buchung kategorisieren |
+| POST | `/bankbuchungen/kategorisieren` | Alle offenen Buchungen mit Regelwerk kategorisieren |
+| POST | `/bankbuchungen/auto-kategorisieren` | Regel-Engine ausführen (kein Überschreiben manueller Kategorien) |
+
+### Eingangsbelege (1.32.0)
+| Methode | Pfad | Zweck |
+|---|---|---|
+| GET | `/belege` (≡ `/eingangsrechnungen`) | Belege mit `q`, `typ`, `freigabe`, `ohneBetrag`, `unkontiert` filtern |
+| POST | `/beleg` (≡ `/eingangsrechnung`) | Beleg anlegen `{lieferant, nummer, brutto, netto?, ust?, rechnungsdatum, kategorieId?, dateiBase64?, mime?}` |
+| POST | `/belege/bulk` | Mehrere Belege löschen `{aktion:"loeschen", ids:[…]}` (nur unbezahlt/nicht freigegeben) |
+| POST | `/beleg/extrahieren` | OCR + Belegfelder aus `{base64, mime}` — 422 statt 500 |
+| PATCH/DELETE | `/beleg/:id` | Belegfelder korrigieren bzw. nur unbezahlte Belege löschen |
+| GET | `/beleg/:id/datei` | Originaldatei als base64 |
+| GET | `/beleg/:id/text` | Persistenter OCR-Text oder On-demand-Extraktion mit 25-s-Limit/408 |
+| POST | `/beleg/:id/upload` | Datei ersetzen `{base64, mime}` (GoBD-Guards) |
+| POST | `/beleg/:id/zahlung` | Teilzahlung `{betrag, datum?}`; `bezahltAm` nur bei voller Deckung |
+| POST | `/beleg/:id/freigabe` | `{zustand:"neu"|"geprueft"|"freigegeben"}` mit Audit |
+
+### Bank-Importe und Buchungen (1.32.0)
+| Methode | Pfad | Zweck |
+|---|---|---|
+| POST | `/bankimport` (≡ `/bankbuchungen/import`) | Bankimport ausführen |
+| GET/DELETE | `/bankimporte`, `/bankimport/:id` | Importe lesen/nur unverbuchte löschen |
+| POST | `/bankbuchungen/loeschen` | Unverbuchte Buchung löschen (GoBD-Guard) |
+| PUT/DELETE | `/bankbuchung/:id` | Buchung korrigieren/löschen (zugeordnete bleiben unangetastet) |
+| POST | `/bankbuchung/:id/status` | Status ändern |
+| POST | `/bankbuchung/:id/split` | Buchung aufteilen — Summe muss exakt decken |
+
+### Berichte, DATEV und Kanzlei (1.32.0)
+| Methode | Pfad | Zweck |
+|---|---|---|
+| GET | `/berichte/katalog` | 12 Berichte mit Gruppen/Formaten |
+| GET | `/berichte/:id` | Bericht als `json`, `csv` oder `pdf` (`von`, `bis`, `kontoId`, `satz`) |
+| GET | `/ustva` | USt-Auswertung ohne Proforma (`invoices.typ`) |
+| GET | `/statistik/ausgaben` | Ausgaben nach Kategorie (`von`, `bis`, `kontoId`) |
+| POST | `/datev-export` (≡ `/export/datev`) | DATEV-Stapel + Beleg-ZIP, optional `nurFreigegebene` |
+| POST | `/stb-paket` | Steuerberater-Paket mit CSV, Beleg-ZIP, EÜR und offenen Posten |
+| GET | `/klaerungen` | Klärungsfälle (`status` optional: aktiv/offen/beantwortet/geklaert) |
+
+### Zahlungen und Stammdaten (1.32.0)
+| Methode | Pfad | Zweck |
+|---|---|---|
+| GET | `/rechnung/:id/zahlungen` | Zahlungshistorie einer Rechnung |
+| PATCH | `/rechnung/:id/zahlungsstand` | `bezahltBetrag` und/oder `bezahltAm` setzen (Konsistenzregel) |
+| PATCH | `/rechnung-entwurf/:id` | Entwurfsfelder mit `faelligkeitsdatum`, `zielTage` und Positionen mergen |
+| GET | `/gutschriften` | Gutschriften mit Rechnungsbezug |
+| GET/POST | `/unternehmen` | Unternehmens-Stammdaten lesen/Merge-Whitelist aktualisieren |
+| GET | `/posteingang` | Post-Manager lesen |
+| POST | `/posteingang/:id/status` | `{status:"neu"|"gebucht"|"abgelegt"}` mit Audit |
+
 ### Kostenpläne / HKP (1.25.0+)
 | Methode | Pfad | Zweck |
 |---|---|---|
@@ -196,6 +252,12 @@ erreichbar. `abgelehnt` gibt das Dokument wieder frei.
 | POST | `/mail/:id/gelesen` · `/markierung` · `/verschieben` | Status (IMAP-Move) |
 | POST | `/mails/sync` | Gezielter Sync `{kontoId?, ordner?}` |
 | GET | `/mail-ordner` · GET `/versand-log` | Ordner / Versand-Protokoll |
+
+Beim IMAP-Move wird die Ziel-UID per UIDPLUS oder Message-ID-Suche bestimmt.
+Liefert der Server keine bestätigte UID, antwortet `/verschieben` mit
+`synchronisationNoetig:true`; die lokale Altzeile wird verworfen und der nächste
+Sync importiert die Mail mit der korrekten UID erneut. Weich gelöschte Entwürfe
+werden weder direkt noch über die Versand-Queue gesendet.
 
 ### Kontakte, Aufgaben, Kalender
 | Methode | Pfad | Zweck |

@@ -58,16 +58,21 @@ export async function uebersetzeBatch(
   const fehlende: { idx: number; text: string }[] = [];
 
   const hashes = texte.map((t) => hash(t, ziel));
-  const gecacht = await db
-    .select()
-    .from(translationCache)
-    .where(
-      and(
-        inArray(translationCache.hash, hashes),
-        eq(translationCache.zielSprache, ziel),
-      ),
-    );
-  const cacheMap = new Map(gecacht.map((c) => [c.hash, c.ziel]));
+  // Cache ist optional: alte Bestands-DBs ohne translation_cache dürfen die
+  // Übersetzung trotzdem nutzen (Migration legt sie beim Start nach).
+  let cacheMap = new Map<string, string>();
+  try {
+    const gecacht = await db
+      .select()
+      .from(translationCache)
+      .where(
+        and(
+          inArray(translationCache.hash, hashes),
+          eq(translationCache.zielSprache, ziel),
+        ),
+      );
+    cacheMap = new Map(gecacht.map((c) => [c.hash, c.ziel]));
+  } catch { /* Cache optional — im Zweifel frisch übersetzen */ }
 
   texte.forEach((t, i) => {
     const hit = cacheMap.get(hashes[i]);
@@ -90,7 +95,8 @@ export async function uebersetzeBatch(
             zielSprache: ziel,
             ziel: ergebnis[teil[j].idx],
           })
-          .onDuplicateKeyUpdate({ set: { ziel: ergebnis[teil[j].idx] } });
+          .onDuplicateKeyUpdate({ set: { ziel: ergebnis[teil[j].idx] } })
+          .catch(() => undefined);
       }
     }
   }

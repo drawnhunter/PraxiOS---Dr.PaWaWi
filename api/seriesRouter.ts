@@ -1,3 +1,4 @@
+import { datumBerlin, heuteBerlin } from "./lib/datum";
 // ── Serien-Rechnungen (wiederkehrende Belege) ──────────────────────────────
 // Aus einer Rechnung als Serie speichern; wenn faellig, per Klick einen
 // Entwurf erzeugen (GoBD: Nummer erst beim Finalisieren). Keine Stille
@@ -21,7 +22,7 @@ const itemInput = z.object({
 function plusTage(iso: string, tage: number): string {
   const d = new Date(iso + "T00:00:00Z");
   d.setUTCDate(d.getUTCDate() + tage);
-  return d.toISOString().slice(0, 10);
+  return datumBerlin(d);
 }
 
 export const seriesRouter = createRouter({
@@ -32,7 +33,7 @@ export const seriesRouter = createRouter({
       db.select().from(customers),
     ]);
     const kMap = new Map(kundenListe.map((k) => [k.id, k.name]));
-    const heute = new Date().toISOString().slice(0, 10);
+    const heute = heuteBerlin();
     return reihen.map((s) => ({
       ...s,
       kundeName: kMap.get(s.customerId) ?? "—",
@@ -122,7 +123,7 @@ export const seriesRouter = createRouter({
 
       const items = JSON.parse(s.itemsJson) as z.infer<typeof itemInput>[];
       const totals = computeTotals(items.map((it) => ({ ...it, beschreibung: it.beschreibung ?? null })));
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const ziel = kunde.zahlungszielTage ?? settings?.standardZahlungsziel ?? 14;
 
       const [res] = await db.insert(invoices).values({
@@ -184,7 +185,7 @@ export const seriesRouter = createRouter({
 
   faelligAnzahl: rechtQuery("abrechnung").query(async () => {
     const reihen = await getDb().select().from(invoiceSeries);
-    const heute = new Date().toISOString().slice(0, 10);
+    const heute = heuteBerlin();
     return { anzahl: reihen.filter((s) => s.aktiv && s.naechsteFaellig <= heute).length };
   }),
 });

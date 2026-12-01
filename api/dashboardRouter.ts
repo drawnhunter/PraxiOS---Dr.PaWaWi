@@ -1,3 +1,4 @@
+import { datumBerlin, heuteBerlin } from "./lib/datum";
 import {
   createRouter,
   rechtQuery,
@@ -6,21 +7,23 @@ import { getDb } from "./queries/connection";
 import { customers, invoices, planEntries, reminders, therapyPlans, users } from "@db/schema";
 import { and, asc, count, eq, gte, lt } from "drizzle-orm";
 import { heuteIso } from "./lib/kalender";
+import { ladeGutschriftSummen, offenerRechnungsbetrag } from "./queries/invoicing";
 
 export const dashboardRouter = createRouter({
   stats: rechtQuery("abrechnung").query(async () => {
     const db = getDb();
-    const alle = await db.select().from(invoices);
+    const [alle, gutschriften] = await Promise.all([
+      db.select().from(invoices),
+      ladeGutschriftSummen(),
+    ]);
 
     const finalisiert = alle.filter((r) => r.status !== "entwurf");
-    const heute = new Date().toISOString().slice(0, 10);
+    const heute = heuteBerlin();
     const monatStart = heute.slice(0, 7) + "-01";
 
-    const offene = finalisiert.filter((r) => {
-      const bezahltCent = Math.round(Number(r.bezahltBetrag) * 100);
-      const bruttoCent = Math.round(Number(r.brutto) * 100);
-      return r.status === "finalisiert" && bezahltCent < bruttoCent;
-    });
+    const offene = finalisiert.filter((r) =>
+      r.status === "finalisiert" && offenerRechnungsbetrag(r, gutschriften) > 0.004
+    );
 
     const ueberfaellig = offene.filter((r) => r.faelligkeitsdatum < heute);
 
@@ -33,7 +36,7 @@ export const dashboardRouter = createRouter({
     );
     const offenGesamt = summe(
       offene,
-      (r) => Number(r.brutto) - Number(r.bezahltBetrag),
+      (r) => offenerRechnungsbetrag(r, gutschriften),
     );
 
     const entwuerfe = alle.filter((r) => r.status === "entwurf").length;
@@ -55,7 +58,7 @@ export const dashboardRouter = createRouter({
     const db = getDb();
     const start = new Date();
     start.setDate(start.getDate() - 30);
-    const seit = start.toISOString().slice(0, 10);
+    const seit = datumBerlin(start);
     return db
       .select()
       .from(invoices)
@@ -112,13 +115,16 @@ export const dashboardRouter = createRouter({
 
   mahnFaellig: rechtQuery("abrechnung").query(async () => {
     const db = getDb();
-    const heute = new Date().toISOString().slice(0, 10);
-    const alle = await db.select().from(invoices);
-    const alleMahnungen = await db.select().from(reminders);
+    const heute = heuteBerlin();
+    const [alle, alleMahnungen, gutschriften] = await Promise.all([
+      db.select().from(invoices),
+      db.select().from(reminders),
+      ladeGutschriftSummen(),
+    ]);
 
     const offene = alle.filter((r) => {
       if (r.status !== "finalisiert") return false;
-      const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+      const offen = offenerRechnungsbetrag(r, gutschriften);
       return offen > 0.004 && r.faelligkeitsdatum < heute;
     });
 
@@ -134,7 +140,7 @@ export const dashboardRouter = createRouter({
           nummer: r.nummer,
           kunde: r.kundeName,
           faelligkeitsdatum: r.faelligkeitsdatum,
-          offenBetrag: Number(r.brutto) - Number(r.bezahltBetrag),
+          offenBetrag: offenerRechnungsbetrag(r, gutschriften),
           anzahlStufen: stufen.length,
           letzteStufe: hoechste || null,
           naechsteStufe: Math.min(3, hoechste + 1),

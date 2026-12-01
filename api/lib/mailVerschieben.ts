@@ -1,0 +1,66 @@
+// ── Lokaler Ordner-Move mit Kollisions-Heilung (v1.21.11, Bus #197) ─────────
+// Hintergrund: mail_eindeutig (konto_id, ordner, uid) verletzt den Move, wenn im
+// Zielordner schon eine Zeile mit derselben UID liegt (früherer Move, Import-
+// Duplikat, UIDVALIDITY-Relikt). Bisher: ungefangene DB-Exception = HTTP 500.
+// UIDs sind serverseitig je Ordner eindeutig — eine Kollision ist also immer ein
+// lokales Duplikat und darf zusammengeführt statt abgelehnt werden.
+import { and, eq } from "drizzle-orm";
+import { getDb } from "../queries/connection";
+import { mailMails } from "@db/schema";
+
+export function uidAusMoveErgebnis(
+  ergebnis: { uidMap?: Map<number, number> } | false | null | undefined,
+  quellUid: number,
+): number | null {
+  if (!ergebnis) return null;
+  const uid = ergebnis.uidMap?.get(quellUid);
+  return typeof uid === "number" && Number.isSafeInteger(uid) && uid > 0 ? uid : null;
+}
+
+export async function verschiebeMailLokal(
+  m: typeof mailMails.$inferSelect,
+  ziel: string,
+  optionen?: { uid?: number | null; geloeschtAm?: Date | null },
+): Promise<{ ok: boolean; zusammengefuehrt?: boolean; synchronisationNoetig?: boolean; fehler?: string }> {
+  const db = getDb();
+  try {
+    // Ohne serverseitig bestätigte Ziel-UID darf die alte UID nicht weiterverwendet
+    // werden: Sie könnte im Zielordner zu einer anderen Mail gehören. Der nächste
+    // Sync importiert die verschobene Mail mit ihrer echten UID erneut.
+    if (optionen?.uid === null) {
+      await db.delete(mailMails).where(eq(mailMails.id, m.id));
+      return { ok: true, synchronisationNoetig: true };
+    }
+    const zielUid = optionen?.uid ?? m.uid;
+    const kollision = await db.query.mailMails.findFirst({
+      where: and(eq(mailMails.kontoId, m.kontoId), eq(mailMails.ordner, ziel), eq(mailMails.uid, zielUid)),
+    });
+    if (kollision && kollision.id !== m.id) {
+      // Zielzeile mit fehlendem Inhalt aus der Quellzeile anreichern, dann Quelle weg
+      await db
+        .update(mailMails)
+        .set({
+          textPlain: kollision.textPlain ?? m.textPlain,
+          textHtml: kollision.textHtml ?? m.textHtml,
+          anhaenge: kollision.anhaenge ?? m.anhaenge,
+          datum: kollision.datum ?? m.datum,
+          betreff: kollision.betreff ?? m.betreff,
+          messageId: kollision.messageId ?? m.messageId,
+          geloeschtAm: optionen?.geloeschtAm !== undefined
+            ? optionen.geloeschtAm
+            : kollision.geloeschtAm ?? m.geloeschtAm,
+        })
+        .where(eq(mailMails.id, kollision.id));
+      await db.delete(mailMails).where(eq(mailMails.id, m.id));
+      return { ok: true, zusammengefuehrt: true };
+    }
+    await db.update(mailMails).set({
+      ordner: ziel,
+      uid: zielUid,
+      ...(optionen?.geloeschtAm !== undefined ? { geloeschtAm: optionen.geloeschtAm } : {}),
+    }).where(eq(mailMails.id, m.id));
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, fehler: e instanceof Error ? e.message.slice(0, 300) : String(e) };
+  }
+}

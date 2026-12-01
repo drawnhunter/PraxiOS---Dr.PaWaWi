@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./datum";
 // ── Abwesenheitsnotiz (v1.20): serverseitiger Auto-Reply ────────────────────
 // Gmail/Outlook-Modell: Zeitraum von–bis, 1× je Absender in 4 Tagen,
 // Newsletter/noreply/Listen nie beantworten, optional nur bekannte Kontakte.
@@ -14,7 +15,7 @@ const AUSGESCHLOSSEN = /noreply|no-reply|newsletter|mailer-daemon|notifications@
 /** Sendet ggf. eine Abwesenheitsnotiz (alle Bedingungen geprüft). Feuer-und-vergessen-sicher. */
 export async function vielleichtAbwesenheitSenden(konto: Konto, geparst: Geparst): Promise<void> {
   if (!konto.abwesenheitAktiv || !konto.abwesenheitText?.trim()) return;
-  const heute = new Date().toISOString().slice(0, 10);
+  const heute = heuteBerlin();
   if (konto.abwesenheitVon && heute < konto.abwesenheitVon) return;
   if (konto.abwesenheitBis && heute > konto.abwesenheitBis) return;
 

@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { KonfliktDialog } from "@/components/KonfliktDialog";
 import { useNavigate, useParams, Link } from "react-router";
 import { trpc } from "@/providers/trpc";
-import { geld, datum, parseGeldInput, parseMengeInput, mengeFmt } from "@/lib/format";
+import { geld, datum, parseGeldInput, parseMengeInput, mengeFmt, offenerRechnungsbetragUi } from "@/lib/format";
 import {
   computeTotals,
   ZAHLUNGSZIELE_TAGE,
@@ -103,12 +104,15 @@ export default function InvoiceDetail() {
   const [zahlbetrag, setZahlbetrag] = useState("");
   const [fehler, setFehler] = useState<string>("");
   const [adressDialog, setAdressDialog] = useState<null | "speichern" | "finalisieren">(null);
+  const versionRef = useRef<string | null>(null);
+  const [konflikt, setKonflikt] = useState<string | null>(null);
 
   const r = rechnung.data;
   const istEntwurf = r?.status === "entwurf";
+  const ich = trpc.auth.me.useQuery();
   const kunde = trpc.customers.get.useQuery(
     { id: r?.customerId ?? 0 },
-    { enabled: !!r },
+    { enabled: !!r && !(ich.data?.rechte ?? []).some((r) => r === "kanzlei" || r === "steuerberater") },
   );
   const kundenUpdate = trpc.customers.update.useMutation();
   const lieferscheinErstellen = trpc.deliveryNotes.createFromInvoice.useMutation({
@@ -118,6 +122,7 @@ export default function InvoiceDetail() {
   // Edit-State aus geladenen Daten befüllen (einmalig je Beleg)
   useEffect(() => {
     if (!r || kopf) return;
+    versionRef.current = r.updatedAt ? String(r.updatedAt) : null;
     setKopf({
       rechnungsdatum: r.rechnungsdatum,
       faelligkeitsdatum: r.faelligkeitsdatum,
@@ -182,7 +187,12 @@ export default function InvoiceDetail() {
     utils.dashboard.stats.invalidate();
   };
 
-  const speichern = trpc.invoices.updateDraft.useMutation({ onSuccess: inval });
+  const speichern = trpc.invoices.updateDraft.useMutation({
+    onSuccess: (res) => {
+      if (res?.updatedAt) versionRef.current = String(res.updatedAt);
+      inval();
+    },
+  });
   const finalisieren = trpc.invoices.finalize.useMutation({ onSuccess: inval });
   const loeschen = trpc.invoices.delete.useMutation({
     onSuccess: () => navigate("/rechnungen"),
@@ -211,6 +221,7 @@ export default function InvoiceDetail() {
 
   const bauePayload = () => ({
     id: r.id,
+    version: versionRef.current ?? undefined,
     kopf: {
       customerId: r.customerId,
       rechnungsdatum: kopf.rechnungsdatum,
@@ -250,7 +261,12 @@ export default function InvoiceDetail() {
       setAdressDialog("speichern");
       return;
     }
-    speichern.mutate(bauePayload(), { onError: (e) => setFehler(e.message) });
+    speichern.mutate(bauePayload(), {
+      onError: (e) => {
+        if (e.message.startsWith("KONFLIKT:")) setKonflikt(e.message);
+        else setFehler(e.message);
+      },
+    });
   };
 
   const speichernUndFinalisieren = async () => {
@@ -263,7 +279,9 @@ export default function InvoiceDetail() {
       await speichern.mutateAsync(bauePayload());
       await finalisieren.mutateAsync({ id: r.id });
     } catch (e) {
-      setFehler(e instanceof Error ? e.message : "Fehler beim Finalisieren");
+      const msg = e instanceof Error ? e.message : "Fehler beim Finalisieren";
+      if (msg.startsWith("KONFLIKT:")) setKonflikt(msg);
+      else setFehler(msg);
     }
   };
 
@@ -364,9 +382,7 @@ export default function InvoiceDetail() {
     });
   };
 
-  const offenCent = Math.round(
-    (Number(r.brutto) - Number(r.bezahltBetrag) - Number(r.abschlagBetrag ?? 0)) * 100,
-  );
+  const offenCent = Math.round(offenerRechnungsbetragUi(r) * 100);
 
   return (
     <div>
@@ -1305,7 +1321,23 @@ export default function InvoiceDetail() {
         offen={serieOffen}
         onSchliessen={() => setSerieOffen(false)}
       />
-
+      <KonfliktDialog
+        fehler={konflikt}
+        onAbbrechen={() => setKonflikt(null)}
+        onNeuLaden={() => {
+          setKonflikt(null);
+          setKopf(null);
+          setItems([]);
+          versionRef.current = null;
+          rechnung.refetch();
+        }}
+        onErzwingen={() => {
+          setKonflikt(null);
+          speichern.mutate({ ...bauePayload(), erzwingen: true }, {
+            onError: (e) => setFehler(e.message),
+          });
+        }}
+      />
     </div>
   );
 }

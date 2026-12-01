@@ -2,6 +2,9 @@ import { Routes, Route } from "react-router";
 import Layout from "@/components/Layout";
 import TherapyImport from "@/pages/TherapyImport";
 import Dashboard from "@/pages/Dashboard";
+import Berichte from "@/pages/Berichte";
+import Klaerungen from "@/pages/Klaerungen";
+import Kanzlei from "@/pages/Kanzlei";
 import Kalender from "@/pages/Kalender";
 import OnlineTermine from "@/pages/OnlineTermine";
 import Kostenplaene from "@/pages/Kostenplaene";
@@ -24,6 +27,8 @@ import IncomingInvoices from "@/pages/IncomingInvoices";
 import Lager from "@/pages/Lager";
 import Posteingang from "@/pages/Posteingang";
 import MailPostfach from "@/pages/Mail";
+import MailVerfassen from "@/pages/MailVerfassen";
+import MailFenster from "@/pages/MailFenster";
 import Kontakte from "@/pages/Kontakte";
 import Import from "@/pages/Import";
 import Zahlungsziele from "@/pages/Zahlungsziele";
@@ -55,7 +60,7 @@ export default function App() {
         <Route path="/kalender" element={<Kalender />} />
         <Route path="/online-termine" element={<OnlineTermine />} />
         <Route path="/patienten" element={<Patients />} />
-        <Route path="/kunden" element={<Patients />} />
+        <Route path="/kunden" element={<Customers />} />
         <Route path="/patienten/:id" element={<PatientDetail />} />
         <Route path="/plaene" element={<Plans />} />
         <Route path="/plaene/:id" element={<PlanDetail />} />
@@ -73,6 +78,7 @@ export default function App() {
         <Route path="/e-rechnungen" element={<IncomingInvoices />} />
         <Route path="/lager" element={<Lager />} />
         <Route path="/mail" element={<MailPostfach />} />
+        <Route path="/mail-verfassen" element={<MailVerfassen />} />
         <Route path="/kontakte" element={<Kontakte />} />
         <Route path="/posteingang" element={<Posteingang />} />
         <Route path="/import" element={<Import />} />
@@ -80,6 +86,9 @@ export default function App() {
         <Route path="/therapie-import" element={<TherapyImport />} />
         <Route path="/uebersicht" element={<Dashboard />} />
         <Route path="/statistik" element={<Statistics />} />
+        <Route path="/berichte" element={<Berichte />} />
+        <Route path="/klaerungen" element={<Klaerungen />} />
+        <Route path="/kanzlei" element={<Kanzlei />} />
         <Route path="/bank" element={<Banking />} />
         <Route path="/banking" element={<Banking />} />
         <Route path="/rechnungen/importieren" element={<InvoiceImport />} />
@@ -99,6 +108,8 @@ export default function App() {
         <Route path="/einstellungen" element={<SettingsPage />} />
       </Route>
       <Route path="/bogen/:token" element={<Bogen />} />
+      {/* Mail-Fenster: gelöstes Fenster (Popup) — eigenständig, ohne Layout (ReWaWi #242) */}
+      <Route path="/mail-fenster" element={<MailFenster />} />
       <Route path="/portal/:token" element={<Portal />} />
       <Route path="/online/:token" element={<OnlineGast />} />
       <Route path="/login" element={<Login />} />

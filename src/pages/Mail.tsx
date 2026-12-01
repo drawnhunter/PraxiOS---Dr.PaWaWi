@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { heuteLokal } from "@/lib/format";
+import { useEffect, useRef, useState } from "react";
 import { trpc } from "@/providers/trpc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -6,12 +7,19 @@ import { Badge } from "@/components/ui/badge";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
-  RefreshCw, Search, Paperclip, Brain, Settings2, X, Pencil, FileCheck2, Printer, Star, Pin, PinOff,
-  Reply, ExternalLink, Plus, Trash2, ToggleLeft, ToggleRight, MailPlus, UserPlus, Copy,
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  RefreshCw, Search, Paperclip, Brain, Settings2, X, Pencil, Printer, Star, PinOff,
+  Reply, ExternalLink, Plus, Trash2, ToggleLeft, ToggleRight, MailPlus, UserPlus, Copy, ChevronDown, Languages,
 } from "lucide-react";
 import { Link } from "react-router";
 import { MailVerfassen, VerfassenSchliessenDialog, type VerfassenStart } from "./MailVerfassen";
+import { AnhangVorschauDialog } from "@/components/AnhangVorschauDialog";
+import { SplitButton } from "@/components/SplitButton";
 import { SeitenEinstellung } from "@/components/SeitenEinstellung";
 
 function datumFmt(d: string | Date | null): string {
@@ -26,8 +34,8 @@ type FilterWahl = "alle" | "ungelesen" | "gelesen" | "markiert" | "gesendet" | "
 type SortWahl = "datum_desc" | "datum_asc" | "absender_asc" | "absender_desc" | "groesse_desc" | "groesse_asc";
 
 type Tab =
-  | { typ: "mail"; id: number; betreff: string; geloest?: { x: number; y: number } }
-  | { typ: "verfassen"; schluessel: number; start: VerfassenStart; geloest?: { x: number; y: number } };
+  | { typ: "mail"; id: number; betreff: string }
+  | { typ: "verfassen"; schluessel: number; start: VerfassenStart };
 
 function ladeBreite(key: string, fallback: number): number {
   try {
@@ -46,6 +54,11 @@ function nutzeBreite(key: string, fallback: number, min: number, max: number) {
     localStorage.setItem(key, String(n));
   };
   return [breite, set] as const;
+}
+
+/** Stabiler Tab-Vergleich (Keep-alive macht Objekt-Identität fragil). */
+function gleicherTab(a: Tab, b: Tab): boolean {
+  return a.typ === "mail" && b.typ === "mail" ? a.id === b.id : a.typ === "verfassen" && b.typ === "verfassen" && a.schluessel === b.schluessel;
 }
 
 function Resizer({ onDrag }: { onDrag: (dx: number) => void }) {
@@ -75,7 +88,7 @@ export default function MailPostfach() {
   const [listeBreite, setListeBreite] = nutzeBreite("mail-spalte-liste", 400, 280, 640);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [aktiv, setAktiv] = useState<Tab | null>(null);
-  const [abschlussAktion, setAbschlussAktion] = useState<"loeschen" | "entwurf" | "senden" | null>(null);
+  const [abschlussAktion, setAbschlussAktion] = useState<"loeschen" | "entwurf" | "senden" | "aenderungVerwerfen" | null>(null);
   const [aktionZiel, setAktionZiel] = useState<number | null>(null); // schluessel des Verfassen-Tabs
   const [schliessenDialog, setSchliessenDialog] = useState<number | null>(null);
   const [vorschau, setVorschau] = useState<number | null>(null);
@@ -86,20 +99,15 @@ export default function MailPostfach() {
   const [filter, setFilter] = useState<FilterWahl>("alle");
   const [sortWahl, setSortWahl] = useState<SortWahl>("datum_desc");
   const [seite, setSeite] = useState(1);
+  const [fehlerPopup, setFehlerPopup] = useState(false);
+  const [vollbild, setVollbild] = useState(false);
+  // v1.21.5: Live-Zustände der Verfassen-Tabs (Dirty-Flag + Inhalt fürs Lösen)
+  const verfassenZustaende = useRef(new Map<number, VerfassenStart & { unsaved: boolean }>());
+  const utils = trpc.useUtils();
 
   const oeffneTab = (id: number, betreff: string) => {
-    // Schon (gelöst) offen? → wieder andocken statt Doppelansicht
     const vorhanden = tabs.find((x) => x.typ === "mail" && x.id === id);
-    if (vorhanden) {
-      if (vorhanden.geloest) {
-        const angedockt = { ...vorhanden, geloest: undefined };
-        setTabs((t) => t.map((x) => (x === vorhanden ? angedockt : x)));
-        setAktiv(angedockt);
-      } else {
-        setAktiv(vorhanden);
-      }
-      return;
-    }
+    if (vorhanden) { setAktiv(vorhanden); return; }
     const tab: Tab = { typ: "mail", id, betreff };
     setTabs((t) => [...t, tab]);
     setAktiv(tab);
@@ -111,13 +119,81 @@ export default function MailPostfach() {
   };
   const schliesseTab = (tab: Tab) => {
     if (tab.typ === "verfassen") {
-      // Bei Verfassen-Tabs immer erst fragen (Löschen / Entwurf / Senden)
-      setSchliessenDialog(tab.schluessel);
+      // v1.21.5: Nur fragen, wenn es UNGESPEICHERTE Änderungen gibt —
+      // ein unveränderter gespeicherter Entwurf schließt ohne Dialog.
+      const z = verfassenZustaende.current.get(tab.schluessel);
+      if (z?.unsaved) { setSchliessenDialog(tab.schluessel); return; }
+      verfassenZustaende.current.delete(tab.schluessel);
+      setTabs((t) => t.filter((x) => !gleicherTab(x, tab)));
+      if (aktiv && gleicherTab(aktiv, tab)) setAktiv(null);
       return;
     }
-    setTabs((t) => t.filter((x) => x !== tab));
-    if (aktiv === tab) setAktiv(null);
+    setTabs((t) => t.filter((x) => !gleicherTab(x, tab)));
+    if (aktiv && gleicherTab(aktiv, tab)) setAktiv(null);
   };
+
+  /** v1.21.5: Lösen = ECHTES Browser-Fenster. Der Tab wandert komplett —
+   *  Entwurf wird vorher gespeichert, das Popup lädt ihn frisch vom Server.
+   *  Beim Schließen des Popups landet er wieder als Tab hier (Storage-Signal). */
+  const loeseFenster = async (t: Tab) => {
+    if (t.typ === "mail") {
+      window.open(`/mail-fenster?typ=mail&id=${t.id}`, "_blank", "width=1100,height=850");
+      setTabs((alle) => alle.filter((x) => !gleicherTab(x, t)));
+      if (aktiv && gleicherTab(aktiv, t)) setAktiv(null);
+      return;
+    }
+    const z = verfassenZustaende.current.get(t.schluessel) ?? { ...t.start, unsaved: true };
+    try {
+      const r = await utils.client.postfach.entwurfSpeichern.mutate({
+        id: z.entwurfId ?? undefined,
+        empfaenger: z.empfaenger ?? "", cc: z.cc ?? "", bcc: z.bcc ?? "",
+        kontoId: z.kontoId ?? undefined, betreff: z.betreff ?? "",
+        text: z.html ?? "", anhaenge: z.anhaenge?.length ? z.anhaenge : undefined,
+      });
+      const w = window.open(`/mail-fenster?typ=verfassen&id=${r.id}`, "_blank", "width=1100,height=850");
+      if (!w) { setFehlerPopup(true); return; }
+      verfassenZustaende.current.delete(t.schluessel);
+      setTabs((alle) => alle.filter((x) => !gleicherTab(x, t)));
+      if (aktiv && gleicherTab(aktiv, t)) setAktiv(null);
+      utils.postfach.entwuerfe.invalidate();
+    } catch (e) {
+      alert(`Fenster konnte nicht gelöst werden: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  // Escape schließt die Vollbild-Vorschau (v1.22.3)
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => { if (e.key === "Escape") setVollbild(false); };
+    document.addEventListener("keydown", h);
+    return () => document.removeEventListener("keydown", h);
+  }, []);
+
+  // Rückkehr aus dem gelösten Fenster: Entwurf/Mail wieder als Tab öffnen
+  useEffect(() => {
+    const beiStorage = (ev: StorageEvent) => {
+      if (ev.key !== "pawawi-mailfenster" || !ev.newValue) return;
+      try {
+        const d = JSON.parse(ev.newValue) as { typ?: string; id?: number; aktion?: string };
+        if (d.aktion === "zurueck" && d.typ === "verfassen" && d.id) {
+          utils.postfach.entwurfEinzel.fetch({ id: d.id }).then((e) => {
+            let anhaengeParsed: { dateiname: string; base64: string; mime: string }[] = [];
+            try { anhaengeParsed = e.anhaenge ? JSON.parse(e.anhaenge) : []; } catch { /* egal */ }
+            oeffneVerfassen({
+              empfaenger: e.empfaenger ?? "", cc: e.cc ?? "", bcc: e.bcc ?? "",
+              betreff: e.betreff ?? "", html: e.text ?? "<p><br></p>",
+              kontoId: e.kontoId ?? null, entwurfId: e.id, anhaenge: anhaengeParsed,
+            });
+          }).catch(() => undefined);
+          utils.postfach.entwuerfe.invalidate();
+        }
+        if (d.aktion === "zurueck" && d.typ === "mail" && d.id) oeffneTab(d.id, "");
+        if (d.aktion === "geschlossen") { utils.postfach.entwuerfe.invalidate(); utils.postfach.liste.invalidate(); }
+      } catch { /* ungültiges Signal ignorieren */ }
+    };
+    window.addEventListener("storage", beiStorage);
+    return () => window.removeEventListener("storage", beiStorage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabs]);
 
   // Konsistenz-Wache: aktiv darf nie auf einen nicht mehr existierenden Tab zeigen
   useEffect(() => {
@@ -135,10 +211,18 @@ export default function MailPostfach() {
         <Seitenleiste
           kontoId={kontoId} setKontoId={(v) => { setKontoId(v); setOrdner(null); }}
           ordner={ordner} setOrdner={setOrdner}
+          onVerfassen={() => oeffneVerfassen({ kontoId })}
           onEntwurfOeffnen={(e) => oeffneVerfassen({
             empfaenger: e.empfaenger ?? "", cc: e.cc ?? "", bcc: e.bcc ?? "",
             betreff: e.betreff ?? "", html: e.text ?? "<p><br></p>",
             kontoId: e.kontoId ?? kontoId, entwurfId: e.id,
+            anhaenge: e.anhaengeParsed,
+          })}
+          onGesendetKopie={(e) => oeffneVerfassen({
+            // Versand-Beleg bleibt unangetastet: immer als KOPIE öffnen (neuer Entwurf)
+            empfaenger: e.empfaenger ?? "", cc: e.cc ?? "", bcc: e.bcc ?? "",
+            betreff: e.betreff ?? "", html: e.text ?? "<p><br></p>",
+            kontoId: e.kontoId ?? kontoId, entwurfId: null,
             anhaenge: e.anhaengeParsed,
           })}
         />
@@ -154,6 +238,7 @@ export default function MailPostfach() {
           >
             Postfach
           </button>
+          {/* #175: Der obere Verfassen-Tab ist weg — Verfassen läuft über den „Mail schreiben"-Button in der Sidebar */}
           {tabs.map((t) => {
             const istAktiv = aktiv === t;
             const label = t.typ === "mail" ? (t.betreff || "(kein Betreff)") : "✉ Verfassen";
@@ -161,26 +246,15 @@ export default function MailPostfach() {
             return (
               <div
                 key={key}
-                className={`flex shrink-0 items-center gap-1 rounded-t-md border border-b-0 px-3 py-1.5 text-sm ${istAktiv && !t.geloest ? "border-neutral-300 bg-white font-medium" : "border-transparent bg-neutral-100 text-neutral-500 hover:bg-neutral-200"}`}
+                className={`flex shrink-0 items-center gap-1 rounded-t-md border border-b-0 px-3 py-1.5 text-sm ${istAktiv ? "border-neutral-300 bg-white font-medium" : "border-transparent bg-neutral-100 text-neutral-500 hover:bg-neutral-200"}`}
               >
-                <button onClick={() => { if (!t.geloest) setAktiv(t); }} className="max-w-40 truncate" title={t.geloest ? "Als Fenster gelöst" : label}>{label}</button>
+                <button onClick={() => setAktiv(t)} className="max-w-40 truncate" title={label}>{label}</button>
                 <button
-                  onClick={() => {
-                    if (t.geloest) {
-                      // Wieder anbinden
-                      setTabs((alle) => alle.map((x) => (x === t ? { ...x, geloest: undefined } : x)));
-                      setAktiv({ ...t, geloest: undefined });
-                    } else {
-                      // Als eigenes Fenster lösen
-                      const pos = { x: 140 + tabs.indexOf(t) * 36, y: 110 + tabs.indexOf(t) * 28 };
-                      setTabs((alle) => alle.map((x) => (x === t ? { ...x, geloest: pos } : x)));
-                      if (aktiv === t) setAktiv(null);
-                    }
-                  }}
+                  onClick={() => loeseFenster(t)}
                   className="rounded p-0.5 hover:bg-neutral-300"
-                  title={t.geloest ? "Wieder anbinden" : "Als eigenes Fenster lösen"}
+                  title="Als eigenes Browser-Fenster lösen (Tab wandert ins Popup)"
                 >
-                  {t.geloest ? <Pin className="h-3 w-3" /> : <PinOff className="h-3 w-3" />}
+                  <PinOff className="h-3 w-3" />
                 </button>
                 <button onClick={() => schliesseTab(t)} className="rounded p-0.5 hover:bg-neutral-300"><X className="h-3 w-3" /></button>
               </div>
@@ -188,9 +262,6 @@ export default function MailPostfach() {
           })}
           <div className="ml-auto flex shrink-0 items-center gap-1.5">
             <SeitenEinstellung bereich="mailkonten" titel="Mail-Konten" />
-            <Button size="sm" onClick={() => oeffneVerfassen({ kontoId })}>
-              <Pencil className="mr-1.5 h-4 w-4" /> Verfassen
-            </Button>
           </div>
         </div>
 
@@ -232,15 +303,24 @@ export default function MailPostfach() {
               <Input
                 value={q}
                 onChange={(e) => { setQ(e.target.value); setSeite(1); }}
-                placeholder="Betreff, Absender, Inhalt suchen …"
-                className="h-8 pl-8 text-sm"
+                placeholder="Suche: Name, Betreff, Text · from:/to:/subject:/text: · has:attachment · before:/after:JJJJ-MM-TT"
+                className={`h-8 pl-8 text-sm ${q.trim() ? "ring-2 ring-teal-400 border-teal-300" : ""}`}
               />
+              {q.trim() && (
+                <button
+                  onClick={() => setQ("")}
+                  title="Suche leeren"
+                  className="absolute right-2 top-1.5 rounded p-0.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </div>
           </div>
         )}
 
         {/* Liste + Vorschau (bleibt gemountet, nur versteckt) */}
-        <div className={`min-h-0 flex-1 gap-3 ${aktiv === null ? "flex" : "hidden"}`}>
+        <div className={`relative min-h-0 flex-1 gap-3 ${aktiv === null ? "flex" : "hidden"}`}>
           {/* Spalte 2: Liste (mittig, Outlook) */}
           <div style={{ width: listeBreite }} className="shrink-0">
             <MailListe
@@ -254,26 +334,45 @@ export default function MailPostfach() {
           <Resizer onDrag={(dx) => setListeBreite(listeBreite + dx)} />
           {/* Spalte 3: Vorschau (rechts, Outlook-Lesefenster) */}
           {vorschau !== null && (
-            <MailDetail
-              key={vorschau}
-              id={vorschau}
-              kompakt
-              onAntworten={oeffneVerfassen}
-              onTabOeffnen={oeffneTab}
-              onAusklappen={() => {
-                const m = vorschau;
-                oeffneTab(m, "");
-                setVorschau(null);
-              }}
-              onSchliessen={() => setVorschau(null)}
-            />
+            <div className={vollbild ? "fixed inset-0 z-50 flex flex-col overflow-y-auto bg-white p-4" : "contents"}>
+              {vollbild && (
+                <div className="mb-2 flex justify-end">
+                  <Button size="sm" variant="outline" onClick={() => setVollbild(false)}>Vollbild schließen (Esc)</Button>
+                </div>
+              )}
+              <div className={vollbild ? "flex min-h-0 flex-1 flex-col" : "contents"}>
+                <MailDetail
+                  key={vorschau}
+                  id={vorschau}
+                  kompakt
+                  onAntworten={oeffneVerfassen}
+                  onTabOeffnen={oeffneTab}
+                  onAusklappen={() => {
+                    const m = vorschau;
+                    oeffneTab(m, "");
+                    setVorschau(null);
+                    setVollbild(false);
+                  }}
+                  onSchliessen={() => { setVorschau(null); setVollbild(false); }}
+                />
+              </div>
+            </div>
+          )}
+          {vorschau !== null && !vollbild && (
+            <button
+              className="absolute right-2 top-2 z-10 rounded-md border border-neutral-200 bg-white/90 px-2 py-1 text-xs text-neutral-500 hover:text-teal-700"
+              title="Vorschau im Vollbild"
+              onClick={() => setVollbild(true)}
+            >
+              ⛶ Vollbild
+            </button>
           )}
         </div>
 
         {/* Angedockte Tabs: KEEP-ALIVE — alle bleiben gemountet (State/Scroll/Text bleibt),
-            nur der aktive ist sichtbar. Gelöste Tabs rendern als Schwebefenster. */}
-        {tabs.filter((t) => !t.geloest).map((t) => {
-          const istAktiv = aktiv !== null && !t.geloest && (
+            nur der aktive ist sichtbar. Gelöste Tabs leben als echte Browser-Fenster. */}
+        {tabs.map((t) => {
+          const istAktiv = aktiv !== null && (
             (aktiv.typ === "mail" && t.typ === "mail" && aktiv.id === t.id) ||
             (aktiv.typ === "verfassen" && t.typ === "verfassen" && aktiv.schluessel === t.schluessel)
           );
@@ -286,8 +385,10 @@ export default function MailPostfach() {
                 <MailVerfassen
                   start={t.start}
                   abschlussAktion={aktionZiel === t.schluessel ? abschlussAktion : null}
+                  onZustand={(z) => { verfassenZustaende.current.set(t.schluessel, z); }}
                   onAktionErledigt={() => {
-                    setTabs((alle) => alle.filter((x) => x !== t));
+                    verfassenZustaende.current.delete(t.schluessel);
+                    setTabs((alle) => alle.filter((x) => !gleicherTab(x, t)));
                     if (istAktiv) setAktiv(null);
                     setAbschlussAktion(null);
                     setAktionZiel(null);
@@ -299,93 +400,23 @@ export default function MailPostfach() {
         })}
       </div>
 
-      {/* ── Gelöste Tabs als schwebende Fenster ── */}
-      {tabs.filter((t) => t.geloest).map((t) => {
-        const key = t.typ === "mail" ? `m${t.id}` : `v${t.schluessel}`;
-        const titel = t.typ === "mail" ? (t.betreff || "(kein Betreff)") : "✉ Verfassen";
-        return (
-          <Schwebefenster
-            key={key}
-            titel={titel}
-            start={t.geloest!}
-            onAnbinden={() => {
-              setTabs((alle) => alle.map((x) => (x === t ? { ...x, geloest: undefined } : x)));
-              setAktiv({ ...t, geloest: undefined });
-            }}
-            onSchliessen={() => schliesseTab(t)}
-          >
-            {t.typ === "mail" ? (
-              <MailDetail key={`f${t.id}`} id={t.id} kompakt={false} onAntworten={oeffneVerfassen} onTabOeffnen={oeffneTab} />
-            ) : (
-              <MailVerfassen
-                key={`f${t.schluessel}`}
-                start={t.start}
-                abschlussAktion={aktionZiel === t.schluessel ? abschlussAktion : null}
-                onAktionErledigt={() => {
-                  setTabs((alle) => alle.filter((x) => x !== t));
-                  setAbschlussAktion(null);
-                  setAktionZiel(null);
-                }}
-              />
-            )}
-          </Schwebefenster>
-        );
-      })}
+      {fehlerPopup && (
+        <div className="fixed bottom-4 right-4 z-50 max-w-sm rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow-xl">
+          Der Browser hat das Popup blockiert. Bitte Popups für diese Seite erlauben und erneut „Lösen" klicken.
+          <button className="ml-2 font-medium underline" onClick={() => setFehlerPopup(false)}>OK</button>
+        </div>
+      )}
 
       {schliessenDialog !== null && (() => {
         const dlg = tabs.find((t) => t.typ === "verfassen" && t.schluessel === schliessenDialog);
         return dlg ? (
           <VerfassenSchliessenDialog
+            istEntwurf={dlg.typ === "verfassen" && Boolean(dlg.start.entwurfId)}
             onWahl={(aktion) => { setAbschlussAktion(aktion); setAktionZiel(schliessenDialog); setSchliessenDialog(null); }}
             onAbbrechen={() => setSchliessenDialog(null)}
           />
         ) : null;
       })()}
-    </div>
-  );
-}
-
-/* ═══ Schwebendes Fenster für gelöste Tabs (verschiebbar, anbindbar) ═══ */
-function Schwebefenster({ titel, start, onAnbinden, onSchliessen, children }: {
-  titel: string;
-  start: { x: number; y: number };
-  onAnbinden: () => void;
-  onSchliessen: () => void;
-  children: React.ReactNode;
-}) {
-  const [pos, setPos] = useState(start);
-  const ziehen = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const dx = e.clientX - pos.x;
-    const dy = e.clientY - pos.y;
-    const bewegen = (ev: MouseEvent) => {
-      setPos({ x: Math.max(0, ev.clientX - dx), y: Math.max(0, ev.clientY - dy) });
-    };
-    const ende = () => {
-      window.removeEventListener("mousemove", bewegen);
-      window.removeEventListener("mouseup", ende);
-    };
-    window.addEventListener("mousemove", bewegen);
-    window.addEventListener("mouseup", ende);
-  };
-  return (
-    <div
-      className="fixed z-40 flex flex-col overflow-hidden rounded-lg border border-neutral-300 bg-white shadow-2xl"
-      style={{ left: pos.x, top: pos.y, width: "min(820px, 90vw)", height: "min(74vh, 900px)" }}
-    >
-      <div
-        onMouseDown={ziehen}
-        className="flex shrink-0 cursor-move items-center gap-2 border-b border-neutral-200 bg-neutral-50 px-3 py-2 select-none"
-      >
-        <span className="min-w-0 flex-1 truncate text-sm font-medium">{titel}</span>
-        <button onClick={onAnbinden} className="rounded p-1 text-neutral-500 hover:bg-neutral-200" title="Wieder anbinden">
-          <Pin className="h-4 w-4" />
-        </button>
-        <button onClick={onSchliessen} className="rounded p-1 text-neutral-500 hover:bg-neutral-200" title="Schließen">
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col p-2">{children}</div>
     </div>
   );
 }
@@ -406,10 +437,12 @@ function ladeJson<T>(key: string, fallback: T): T {
   }
 }
 
-function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onEntwurfOeffnen }: {
+function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onVerfassen, onEntwurfOeffnen, onGesendetKopie }: {
   kontoId: number | null; setKontoId: (v: number | null) => void;
   ordner: string | null; setOrdner: (v: string | null) => void;
+  onVerfassen: () => void;
   onEntwurfOeffnen: (e: EntwurfEintrag) => void;
+  onGesendetKopie: (e: EntwurfEintrag) => void;
 }) {
   const postfaecher = trpc.postfach.postfaecher.useQuery();
   const sync = trpc.postfach.syncJetzt.useMutation({ onSuccess: () => postfaecher.refetch() });
@@ -421,6 +454,8 @@ function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onEntwurfOeffnen
   const [kontext, setKontext] = useState<{ x: number; y: number; fav: OrdnerFavorit } | null>(null);
   const [kontoKontext, setKontoKontext] = useState<{ x: number; y: number; kontoId: number; kontoName: string } | null>(null);
   const [dragKonto, setDragKonto] = useState<number | null>(null);
+  // #128.5: Klappbare Ordner je Konto (Betterbird-Standard; Default: aktives Konto offen)
+  const [aufgeklappt, setAufgeklappt] = useState<Record<number, boolean>>({});
 
   // Konten in gespeicherter Reihenfolge (unbekannte hinten anhängen)
   const kontenSortiert = [...(postfaecher.data ?? [])].sort((a, b) => {
@@ -453,6 +488,10 @@ function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onEntwurfOeffnen
 
   return (
     <div className="h-full space-y-1 overflow-y-auto rounded-lg border border-neutral-200 bg-white p-3" onClick={() => { setKontext(null); setKontoKontext(null); }}>
+      {/* #168: prominenter „Mail schreiben"-Button direkt über den Postfächern */}
+      <Button className="mb-2 w-full" onClick={onVerfassen}>
+        <Pencil className="mr-1.5 h-4 w-4" /> Mail schreiben
+      </Button>
       <div className="mb-2 flex items-center justify-between">
         <span className="text-xs font-medium uppercase tracking-wide text-neutral-500">Postfächer</span>
         <Link to="/einstellungen" title="Konten verwalten">
@@ -501,6 +540,13 @@ function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onEntwurfOeffnen
         >
           <div className="flex items-center gap-1">
             <button
+              onClick={() => setAufgeklappt((a) => ({ ...a, [k.id]: !(a[k.id] ?? (kontoId === k.id)) }))}
+              className="rounded p-1 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+              title="Ordner ein-/ausklappen"
+            >
+              <ChevronDown className={`h-3.5 w-3.5 transition-transform ${(aufgeklappt[k.id] ?? (kontoId === k.id)) ? "" : "-rotate-90"}`} />
+            </button>
+            <button
               onClick={() => setKontoId(k.id)}
               onContextMenu={(e) => { e.preventDefault(); setKontext(null); setKontoKontext({ x: e.clientX, y: e.clientY, kontoId: k.id, kontoName: k.name }); }}
               className={`flex-1 cursor-grab truncate rounded-md px-2 py-1.5 text-left text-sm active:cursor-grabbing ${kontoId === k.id && !ordner ? "bg-neutral-100 font-medium" : "hover:bg-neutral-50"}`}
@@ -517,7 +563,7 @@ function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onEntwurfOeffnen
               <RefreshCw className={`h-3.5 w-3.5 ${sync.isPending ? "animate-spin" : ""}`} />
             </button>
           </div>
-          {kontoId === k.id && k.ordner.map((o) => (
+          {(aufgeklappt[k.id] ?? (kontoId === k.id)) && k.ordner.map((o) => (
             <button
               key={o.name}
               onClick={() => setOrdner(ordner === o.name ? null : o.name)}
@@ -544,6 +590,8 @@ function Seitenleiste({ kontoId, setKontoId, ordner, setOrdner, onEntwurfOeffnen
       )}
       <EntwuerfeSektion onOeffnen={onEntwurfOeffnen} />
       <AusgangSektion />
+      <GesendetSektion onKopie={onGesendetKopie} />
+      <PapierkorbSektion />
       <RegelnSektion />
 
       {/* ── Rechtsklick-Menü (Favoriten + Ordner-Aktionen) ── */}
@@ -744,6 +792,123 @@ function EntwuerfeSektion({ onOeffnen }: { onOeffnen: (e: EntwurfEintrag) => voi
 }
 
 /* ═══ Ausgang (Zwischenpforte: Versand läuft / fehlgeschlagen) ═══ */
+/** v1.21.7: Versendete Entwürfe = Versand-Belege (nichts geht mehr nach „Senden" verloren).
+ *  Öffnen immer als Kopie — der Beleg selbst bleibt unverändert. */
+function GesendetSektion({ onKopie }: { onKopie: (e: EntwurfEintrag) => void }) {
+  const liste = trpc.postfach.entwuerfeGesendet.useQuery(undefined, { refetchInterval: 30000 });
+  const [offen, setOffen] = useState(false);
+  const eintraege = (liste.data ?? []) as EntwurfEintrag[];
+  if (eintraege.length === 0) return null;
+  return (
+    <div className="mt-3 border-t border-neutral-100 pt-2">
+      <button className="flex w-full items-center gap-1 text-xs font-medium uppercase tracking-wide text-teal-700" onClick={() => setOffen(!offen)}>
+        <ChevronDown className={`h-3 w-3 transition-transform ${offen ? "" : "-rotate-90"}`} />
+        Gesendet ({eintraege.length})
+      </button>
+      {offen && (
+        <div className="mt-1 space-y-0.5">
+          {eintraege.map((e) => {
+            let anhaengeParsed: EntwurfEintrag["anhaengeParsed"] = [];
+            try { anhaengeParsed = e.anhaenge ? JSON.parse(e.anhaenge) : []; } catch { /* egal */ }
+            return (
+              <button
+                key={e.id}
+                className="w-full rounded-md bg-teal-50/50 px-2 py-1.5 text-left text-xs hover:bg-teal-50"
+                title={`Versendet ${new Date(e.updatedAt).toLocaleString("de-DE")} — als Kopie erneut verwenden`}
+                onClick={() => onKopie({ ...e, anhaengeParsed })}
+              >
+                <span className="block truncate font-medium">{e.betreff || "(kein Betreff)"}</span>
+                <span className="block truncate text-neutral-500">an {e.empfaenger || "—"} · {new Date(e.updatedAt).toLocaleDateString("de-DE")}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** v1.21.7: Papierkorb — weich gelöschte Mails + Entwürfe, mit Wiederherstellen. */
+function PapierkorbSektion() {
+  const utils = trpc.useUtils();
+  const [offen, setOffen] = useState(false);
+  const [bestaetigen, setBestaetigen] = useState<{ typ: "mail" | "entwurf"; id: number; betreff: string } | null>(null);
+  const liste = trpc.postfach.papierkorb.useQuery(undefined, { refetchInterval: 30000 });
+  const wiederherstellen = trpc.postfach.wiederherstellen.useMutation({
+    onSuccess: () => { utils.postfach.papierkorb.invalidate(); utils.postfach.liste.invalidate(); utils.postfach.entwuerfe.invalidate(); utils.postfach.postfaecher.invalidate(); },
+  });
+  const endgueltig = trpc.postfach.endgueltigLoeschen.useMutation({
+    onSuccess: () => { utils.postfach.papierkorb.invalidate(); },
+  });
+  const anzahl = (liste.data?.mails.length ?? 0) + (liste.data?.entwuerfe.length ?? 0);
+  return (
+    <div className="mt-3 border-t border-neutral-100 pt-2">
+      <button
+        className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium ${anzahl > 0 ? "text-neutral-700 hover:bg-neutral-100" : "text-neutral-400"}`}
+        onClick={() => setOffen(true)}
+        title="Weich gelöschte Mails und Entwürfe — wiederherstellen oder endgültig löschen"
+      >
+        <Trash2 className="h-3.5 w-3.5" /> Papierkorb{anzahl > 0 ? ` (${anzahl})` : ""}
+      </button>
+      <Dialog open={offen} onOpenChange={setOffen}>
+        <DialogContent className="flex max-h-[80vh] max-w-2xl flex-col">
+          <DialogHeader>
+            <DialogTitle>Papierkorb</DialogTitle>
+          </DialogHeader>
+          <p className="text-xs text-neutral-500">
+            Gelöschte Mails und Entwürfe bleiben hier erhalten (Aufbewahrung: Einstellungen → Mail).
+            „Wiederherstellen" holt sie zurück, „Endgültig löschen" entfernt sie auch vom Mailserver.
+          </p>
+          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+            {anzahl === 0 && <p className="py-8 text-center text-sm text-neutral-400">Der Papierkorb ist leer.</p>}
+            {(liste.data?.entwuerfe ?? []).map((e) => (
+              <div key={`e${e.id}`} className="flex items-center gap-2 rounded-md border border-neutral-100 px-3 py-2 text-sm">
+                <Pencil className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{e.betreff || "(kein Betreff)"} <span className="text-xs text-neutral-400">(Entwurf)</span></span>
+                  <span className="block truncate text-xs text-neutral-500">an {e.empfaenger || "—"} · gelöscht {e.geloeschtAm ? new Date(e.geloeschtAm).toLocaleString("de-DE") : "—"}</span>
+                </div>
+                <Button size="sm" variant="outline" disabled={wiederherstellen.isPending} onClick={() => wiederherstellen.mutate({ typ: "entwurf", id: e.id })}>Wiederherstellen</Button>
+                <Button size="sm" variant="ghost" className="text-red-600" onClick={() => setBestaetigen({ typ: "entwurf", id: e.id, betreff: e.betreff || "(kein Betreff)" })}>Endgültig</Button>
+              </div>
+            ))}
+            {(liste.data?.mails ?? []).map((m) => (
+              <div key={`m${m.id}`} className="flex items-center gap-2 rounded-md border border-neutral-100 px-3 py-2 text-sm">
+                <Paperclip className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{m.betreff || "(kein Betreff)"}</span>
+                  <span className="block truncate text-xs text-neutral-500">{m.absenderName || "—"} · gelöscht {m.geloeschtAm ? new Date(m.geloeschtAm).toLocaleString("de-DE") : "—"}</span>
+                </div>
+                <Button size="sm" variant="outline" disabled={wiederherstellen.isPending} onClick={() => wiederherstellen.mutate({ typ: "mail", id: m.id })}>Wiederherstellen</Button>
+                <Button size="sm" variant="ghost" className="text-red-600" onClick={() => setBestaetigen({ typ: "mail", id: m.id, betreff: m.betreff || "(kein Betreff)" })}>Endgültig</Button>
+              </div>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
+      <AlertDialog open={bestaetigen !== null} onOpenChange={(o) => !o && setBestaetigen(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Endgültig löschen?</AlertDialogTitle>
+            <AlertDialogDescription>
+              „{bestaetigen?.betreff}" wird endgültig entfernt{bestaetigen?.typ === "mail" ? " — auch vom Mailserver" : ""}. Das kann nicht rückgängig gemacht werden.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Abbrechen</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-red-600 hover:bg-red-700"
+              onClick={() => { if (bestaetigen) endgueltig.mutate({ typ: bestaetigen.typ, id: bestaetigen.id }); setBestaetigen(null); }}
+            >
+              Endgültig löschen
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
+
 function AusgangSektion() {
   const utils = trpc.useUtils();
   const entwuerfe = trpc.postfach.entwuerfe.useQuery(undefined, { refetchInterval: 10000 });
@@ -755,7 +920,9 @@ function AusgangSektion() {
   if (liste.length === 0) return null;
   return (
     <div className="mt-3 border-t border-neutral-100 pt-2">
-      <span className="text-xs font-medium uppercase tracking-wide text-amber-600">Ausgang ({liste.length})</span>
+      <span className={`text-xs font-medium uppercase tracking-wide ${liste.some((e) => e.versandFehler) ? "text-red-600" : "text-amber-600"}`}>
+        Ausgang ({liste.length}){liste.some((e) => e.versandFehler) ? " — Versandfehler!" : ""}
+      </span>
       <div className="mt-1 space-y-0.5">
         {liste.map((e) => (
           <div key={e.id} className="rounded-md bg-amber-50/70 px-2 py-1.5 text-xs">
@@ -793,8 +960,27 @@ function AusgangSektion() {
                 </button>
               </>
             ) : (
-              <span className="mt-0.5 flex items-center gap-1.5 text-amber-700">
-                <RefreshCw className="h-3 w-3 animate-spin" /> wird versendet …
+              <span className="mt-0.5 flex flex-col gap-1 text-amber-700">
+                <span className="flex items-center gap-1.5">
+                  <RefreshCw className="h-3 w-3 animate-spin" /> wird versendet …
+                </span>
+                <span className="flex gap-2">
+                  <button
+                    className="text-teal-700 hover:underline"
+                    disabled={entwurfSenden.isPending}
+                    onClick={() => entwurfSenden.mutate({ id: e.id })}
+                    title="Versand erneut anstoßen"
+                  >
+                    Erneut senden
+                  </button>
+                  <button
+                    className="text-neutral-500 hover:underline"
+                    onClick={() => ausgangZurueck.mutate({ id: e.id })}
+                    title="Zurück in die Entwürfe (bearbeitbar)"
+                  >
+                    Bearbeiten
+                  </button>
+                </span>
               </span>
             )}
           </div>
@@ -921,6 +1107,32 @@ function MailListe({ kontoId, ordner, vorschau, onVorschau, q, filter, sortWahl,
   });
   const gesamtSeiten = liste.data ? Math.max(1, Math.ceil(liste.data.gesamt / liste.data.proSeite)) : 1;
   const markieren = trpc.postfach.markieren.useMutation();
+  // #128.7: Kontextmenü pro Mail-Zeile (Rechtsklick)
+  const [kontext, setKontext] = useState<{ x: number; y: number; mail: MailZeile } | null>(null);
+  const gelesenSetzen = trpc.postfach.gelesenSetzen.useMutation({ onSuccess: () => liste.refetch() });
+  const verschieben = trpc.postfach.mailVerschieben.useMutation({ onSuccess: () => { liste.refetch(); setKontext(null); } });
+  const loeschen = trpc.postfach.mailLoeschen.useMutation({ onSuccess: () => { liste.refetch(); setKontext(null); } });
+  // v1.21.9: .eml-Export + Drag-out (DownloadURL = Chromium-Datei-Download)
+  const utils = trpc.useUtils();
+  const emlCache = useRef(new Map<number, { dateiname: string; base64: string } | "lädt">());
+  const emlVorbereiten = async (mailId: number) => {
+    if (emlCache.current.has(mailId)) return;
+    emlCache.current.set(mailId, "lädt");
+    try {
+      const r = await utils.postfach.eml.fetch({ mailId });
+      emlCache.current.set(mailId, { dateiname: r.dateiname, base64: r.base64 });
+    } catch { emlCache.current.delete(mailId); }
+  };
+  const emlDragStart = (e: React.DragEvent, m: { id: number; betreff: string | null }) => {
+    e.dataTransfer.effectAllowed = "copy";
+    const c = emlCache.current.get(m.id);
+    if (c && c !== "lädt") {
+      e.dataTransfer.setData("DownloadURL", `message/rfc822:${c.dateiname}:data:message/rfc822;base64,${c.base64}`);
+    } else {
+      void emlVorbereiten(m.id); // beim nächsten Ziehen ist die Datei fertig
+    }
+    e.dataTransfer.setData("text/plain", m.betreff ?? "(kein Betreff)");
+  };
 
   return (
     <div className="flex h-full flex-col rounded-lg border border-neutral-200 bg-white">
@@ -929,12 +1141,27 @@ function MailListe({ kontoId, ordner, vorschau, onVorschau, q, filter, sortWahl,
         {liste.error && <p className="p-4 text-sm text-red-600">Fehler beim Laden: {liste.error.message}</p>}
         {liste.isLoading && <p className="p-4 text-sm text-neutral-400">Lade …</p>}
         {liste.data?.mails.length === 0 && (
-          <p className="p-4 text-sm text-neutral-400">Keine Mails — Sync-Button am Konto drücken oder Intervall abwarten.</p>
+          <p className="p-4 text-sm text-neutral-400">
+            Keine Mails — Sync-Button am Konto drücken oder Intervall abwarten.
+            {q?.trim() ? (
+              <>
+                <br />
+                <span className="text-amber-700">
+                  Hinweis: Die Suche nach „{q.trim()}" ist aktiv — Begriff im Suchfenster ändern/leeren oder anderen Ordner wählen.
+                </span>
+              </>
+            ) : null}
+          </p>
         )}
         {(liste.data?.mails ?? []).map((m) => (
           <button
             key={m.id}
+            draggable
+            onPointerEnter={() => { void emlVorbereiten(m.id); }}
+            onDragStart={(e) => emlDragStart(e, m)}
+            title="Klick = Vorschau · Ziehen = als .eml in andere Programme exportieren"
             onClick={() => onVorschau(vorschau === m.id ? null : m.id)}
+            onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setKontext({ x: e.clientX, y: e.clientY, mail: m }); }}
             className={`flex w-full flex-col border-b border-neutral-100 px-3 py-2 text-left hover:bg-neutral-50 ${vorschau === m.id ? "bg-teal-50 border-l-2 border-l-teal-600" : ""} ${!m.gelesen ? "bg-teal-50/30" : ""}`}
           >
             <div className="flex w-full items-center gap-2">
@@ -967,6 +1194,92 @@ function MailListe({ kontoId, ordner, vorschau, onVorschau, q, filter, sortWahl,
           <Button variant="ghost" size="sm" disabled={seite >= gesamtSeiten} onClick={() => setSeite(seite + 1)}>→</Button>
         </div>
       )}
+
+      {/* #128.7: Kontextmenü (Rechtsklick auf eine Mail-Zeile) */}
+      {kontext && (
+        <MailKontextMenue
+          x={kontext.x} y={kontext.y} mail={kontext.mail}
+          onSchliessen={() => setKontext(null)}
+          onOeffnen={() => { onVorschau(kontext.mail.id); setKontext(null); }}
+          onAntworten={() => { onVorschau(kontext.mail.id); setKontext(null); }}
+          onVerschieben={(ziel) => verschieben.mutate({ mailId: kontext.mail.id, ordner: ziel })}
+          onGelesenUmschalten={() => gelesenSetzen.mutate({ mailId: kontext.mail.id, gelesen: !kontext.mail.gelesen })}
+          onMarkieren={() => markieren.mutate({ id: kontext.mail.id, markiert: !kontext.mail.markiert }, { onSuccess: () => { liste.refetch(); setKontext(null); } })}
+          onLoeschen={() => {
+            if (window.confirm("Mail löschen? Sie wandert in den Notfall-Löschordner.")) loeschen.mutate({ mailId: kontext.mail.id });
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+type MailZeile = { id: number; betreff: string | null; gelesen: boolean; markiert: boolean };
+
+/* #128.7: Kontextmenü-Komponente (Betterbird-Standard) */
+function MailKontextMenue({ x, y, mail, onSchliessen, onOeffnen, onAntworten, onVerschieben, onGelesenUmschalten, onMarkieren, onLoeschen }: {
+  x: number; y: number; mail: MailZeile;
+  onSchliessen: () => void;
+  onOeffnen: () => void;
+  onAntworten: () => void;
+  onVerschieben: (ziel: string) => void;
+  onGelesenUmschalten: () => void;
+  onMarkieren: () => void;
+  onLoeschen: () => void;
+}) {
+  const postfaecher = trpc.postfach.postfaecher.useQuery();
+
+  // Sammel-Fix: schließt bei Klick außerhalb UND bei Escape
+  useEffect(() => {
+    const klick = (e: MouseEvent) => {
+      const ziel = e.target as HTMLElement;
+      if (!ziel.closest("[data-mailkontext]")) onSchliessen();
+    };
+    const taste = (e: KeyboardEvent) => { if (e.key === "Escape") onSchliessen(); };
+    document.addEventListener("mousedown", klick);
+    document.addEventListener("keydown", taste);
+    return () => {
+      document.removeEventListener("mousedown", klick);
+      document.removeEventListener("keydown", taste);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const eintrag = (label: string, aktion: () => void, klasse = "") => (
+    <button
+      onClick={aktion}
+      className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:bg-neutral-100 ${klasse}`}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <div
+      data-mailkontext
+      className="fixed z-50 w-52 rounded-md border border-neutral-200 bg-white py-1 shadow-xl"
+      style={{ left: Math.min(x, window.innerWidth - 220), top: Math.min(y, window.innerHeight - 300) }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {eintrag("Öffnen", onOeffnen)}
+      {eintrag("Antworten", onAntworten)}
+      {eintrag("Weiterleiten", onAntworten)}
+      <div className="my-1 border-t border-neutral-100" />
+      {eintrag(mail.gelesen ? "Als ungelesen markieren" : "Als gelesen markieren", onGelesenUmschalten)}
+      {eintrag(mail.markiert ? "Markierung entfernen" : "Markieren", onMarkieren)}
+      <div className="my-1 border-t border-neutral-100" />
+      <div className="px-3 py-1 text-[11px] font-medium uppercase tracking-wide text-neutral-400">Verschieben in …</div>
+      {(postfaecher.data ?? []).flatMap((k) => k.ordner.map((o) => (
+        <button
+          key={`${k.id}|${o.name}`}
+          onClick={() => onVerschieben(o.name)}
+          className="block w-full px-5 py-1 text-left text-xs hover:bg-neutral-100"
+        >
+          {o.name} <span className="text-neutral-400">· {k.name}</span>
+        </button>
+      )))}
+      <div className="my-1 border-t border-neutral-100" />
+      {eintrag("Löschen (Notfall-Ordner)", onLoeschen, "text-red-600")}
+      <div className="my-1 border-t border-neutral-100" />
+      {eintrag("Schließen", onSchliessen, "text-neutral-400")}
     </div>
   );
 }
@@ -978,8 +1291,18 @@ function zitatBlock(m: { betreff?: string | null; absenderName?: string | null; 
   return `<blockquote style="border-left:2px solid #d6d3d1;padding-left:8px;color:#57534e"><p style="font-size:12px;color:#78716c">${kopf.replace(/</g, "&lt;")}</p>${inhalt}</blockquote>`;
 }
 
+/* Sprachheuristik (v1.22.1): dominieren englische Stopwörter? Dann Übersetzen-Button. */
+function istNichtDeutsch(text: string): boolean {
+  const w = text.toLowerCase().slice(0, 8000);
+  const z = (liste: string[]) => liste.reduce((a, wort) => a + (w.match(new RegExp(`\\b${wort}\\b`, "g"))?.length ?? 0), 0);
+  const de = z(["der", "die", "das", "und", "ist", "mit", "für", "eine", "einer", "nicht", "sehr", "geehrte", "danke", "bitte", "auf", "von", "zu"]);
+  const en = z(["the", "and", "is", "are", "with", "for", "hello", "thanks", "please", "this", "that", "have", "you", "your", "we", "not"]);
+  if (de >= 4 && de > en * 1.5) return false;
+  return en >= 4 && en > de * 1.5;
+}
+
 /* ═══ Spalte 3: Detail / Vorschau ═══ */
-function MailDetail({ id, kompakt, onAntworten, onTabOeffnen, onAusklappen, onSchliessen, onZurueck }: {
+export function MailDetail({ id, kompakt, onAntworten, onTabOeffnen, onAusklappen, onSchliessen, onZurueck }: {
   id: number;
   kompakt: boolean;
   onAntworten: (m: VerfassenStart) => void;
@@ -994,23 +1317,165 @@ function MailDetail({ id, kompakt, onAntworten, onTabOeffnen, onAusklappen, onSc
   const markieren = trpc.postfach.markieren.useMutation();
   const [belegOk, setBelegOk] = useState<string | null>(null);
   const [adressDialog, setAdressDialog] = useState<{ name: string | null; adresse: string } | null>(null);
+  // v1.22.1: Übersetzung (lokale LibreTranslate, Cache) + Original/Toggle
+  const [uebersetzung, setUebersetzung] = useState<{ text: string; gecached: boolean } | null>(null);
+  const [ansicht, setAnsicht] = useState<"original" | "uebersetzung" | "beide">("original");
+  const [uebersetzungFehler, setUebersetzungFehler] = useState("");
+  // v1.22.5 (#241): Chunk-Loop mit Fortschrittsanzeige (Teil x/y) — langsame Instanzen
+  const [fortschritt, setFortschritt] = useState<{ index: number; anzahl: number } | null>(null);
+  const [gekuerzt, setGekuerzt] = useState(false);
+  const starteUebersetzung = async () => {
+    setUebersetzungFehler("");
+    const teile: string[] = [];
+    try {
+      let anzahl = 1;
+      for (let i = 0; i < anzahl; i++) {
+        setFortschritt({ index: i + 1, anzahl });
+        // #242: 2-Spalten-Streaming — jeder fertige Block erscheint sofort rechts
+        setAnsicht("beide");
+        const r = await utils.postfach.uebersetzenChunk.fetch({ mailId: id, index: i });
+        anzahl = r.anzahl;
+        if (r.gekuerzt) setGekuerzt(true);
+        teile.push(r.text);
+        setUebersetzung({ text: teile.join("\n\n"), gecached: false });
+      }
+      const volltext = teile.join("\n\n");
+      await utils.client.postfach.uebersetzenFinal.mutate({ mailId: id, volltext });
+      setUebersetzung({ text: volltext, gecached: false });
+      setFortschritt(null);
+    } catch (e) {
+      setUebersetzungFehler(e instanceof Error ? e.message : String(e));
+      setFortschritt(null);
+    }
+  };
+  useEffect(() => {
+    setUebersetzung(null);
+    setAnsicht("original");
+    setUebersetzungFehler("");
+    setGekuerzt(false);
+    if (mail.data?.uebersetzungDeutsch) {
+      setUebersetzung({ text: mail.data.uebersetzungDeutsch, gecached: true });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+  // #128.2: Anhangsvorschau (Overlay vor Download)
+  const [vorschau, setVorschau] = useState<{ index: number; name: string; mime: string; base64: string } | null>(null);
+  // #128.6: Bilderblocker (externe Bilder standardmäßig blockiert)
+  const [bilderErlaubt, setBilderErlaubt] = useState(false);
+  const terminAnlegen = trpc.kalenderTermine.anlegen.useMutation();
 
-  const anhangLaden = async (index: number) => {
-    // Gesendet-Anhänge tragen den Inhalt direkt im Meta (kein Server-Fetch nötig)
+  const anhangInhalt = async (index: number): Promise<{ base64: string; dateiname: string; mime: string }> => {
     const meta = mail.data?.anhaengeMeta?.[index] as { inhalt?: string; name?: string; mime?: string } | undefined;
-    const r = meta?.inhalt
-      ? { base64: meta.inhalt, dateiname: meta.name ?? "anhang", mime: meta.mime ?? "application/octet-stream" }
-      : await utils.postfach.anhang.fetch({ mailId: id, index });
-    const blob = new Blob([Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0))], { type: r.mime });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = r.dateiname;
-    a.click();
+    if (meta?.inhalt) {
+      return { base64: meta.inhalt, dateiname: meta.name ?? "anhang", mime: meta.mime ?? "application/octet-stream" };
+    }
+    return utils.postfach.anhang.fetch({ mailId: id, index });
+  };
+
+  // #128.2: Anhang-Klick → Vorschau-Overlay (PDF/Bild/Text/Office), Download per Button
+  const anhangVorschau = async (index: number) => {
+    const meta = mail.data?.anhaengeMeta?.[index] as { name?: string; mime?: string } | undefined;
+    const r = await anhangInhalt(index);
+    setVorschau({ index, name: meta?.name ?? r.dateiname, mime: r.mime, base64: r.base64 });
   };
 
   if (mail.isLoading) return <div className="flex-1 rounded-lg border border-neutral-200 bg-white p-5 text-sm text-neutral-400">Lade …</div>;
   if (!mail.data) return <div className="flex-1 rounded-lg border border-neutral-200 bg-white p-5 text-sm text-red-600">Mail nicht gefunden.</div>;
   const m = mail.data;
+
+  const originalKoerper = m.textHtml && (() => {
+    const sichtbar = m.textHtml
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return sichtbar.length > 0;
+  })() ? (
+    <iframe
+      sandbox=""
+      title="Mail-Inhalt"
+      srcDoc={
+        bilderErlaubt || (JSON.parse(localStorage.getItem("mail-bilder-absender") ?? "[]") as string[]).includes(m.absenderAdresse ?? "")
+          ? m.textHtml
+          : m.textHtml.replace(/<img([^>]*?)src=["']https?:\/\/[^"']*["']/gi, '<div$1style="display:inline-block;min-width:60px;padding:6px 10px;border:1px dashed #d6d3d1;border-radius:6px;color:#a8a29e;font-size:11px" data-blocked-img="1">[externes Bild]</div')
+      }
+      className="h-full min-h-[380px] w-full rounded-md border border-neutral-100"
+    />
+  ) : (m.textPlain ?? "").trim() ? (
+    <pre className="whitespace-pre-wrap font-sans text-sm text-neutral-800">{(m.textPlain ?? "").replace(/\t/g, "    ")}</pre>
+  ) : (
+    <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 rounded-md border border-dashed border-neutral-200 p-6 text-center">
+      <Paperclip className="h-8 w-8 text-neutral-300" />
+      <p className="max-w-sm text-sm text-neutral-500">
+        Diese Nachricht hat keinen Textkörper — der Inhalt steckt in der Termin-Einladung (siehe Karte oben) bzw. den Anhängen.
+      </p>
+    </div>
+  );
+
+  // v1.22.1: Button-Handler (Split-Buttons)
+  const antworten = () => {
+    const zitatHtml = zitatBlock(m);
+    onAntworten({
+      kontoId: m.kontoId,
+      empfaenger: m.absenderAdresse ?? "",
+      betreff: m.betreff?.startsWith("Re:") ? m.betreff : `Re: ${m.betreff ?? ""}`,
+      html: `<p><br></p>${zitatHtml}`,
+      inReplyTo: m.messageId ?? null,
+      references: m.messageId ?? null,
+    });
+  };
+  const allenAntworten = () => {
+    const zitatHtml = zitatBlock(m);
+    const andere = (m.empfaenger ?? "")
+      .split(",")
+      .map((x: string) => x.trim())
+      .filter((x: string) => x && !x.includes("@"));
+    onAntworten({
+      kontoId: m.kontoId,
+      empfaenger: m.absenderAdresse ?? "",
+      cc: andere.join(", "),
+      betreff: m.betreff?.startsWith("Re:") ? m.betreff : `Re: ${m.betreff ?? ""}`,
+      html: `<p><br></p>${zitatHtml}`,
+      inReplyTo: m.messageId ?? null,
+      references: m.messageId ?? null,
+    });
+  };
+  const weiterleiten = () => {
+    const zitatHtml = zitatBlock(m);
+    onAntworten({
+      kontoId: m.kontoId,
+      betreff: m.betreff?.startsWith("Fwd:") ? m.betreff : `Fwd: ${m.betreff ?? ""}`,
+      html: `<p><br></p>${zitatHtml}`,
+    });
+  };
+  const emlDownload = async () => {
+    const r = await utils.postfach.eml.fetch({ mailId: id });
+    const a = document.createElement("a");
+    a.href = `data:message/rfc822;base64,${r.base64}`;
+    a.download = r.dateiname;
+    a.click();
+  };
+  const druckenPdf = () => {
+    // #242: Wenn die Übersetzung sichtbar ist, wird auch diese gedruckt (nicht das Original)
+    const inhalt = ansicht !== "original" && uebersetzung
+      ? `<pre style="white-space:pre-wrap">${uebersetzung.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>`
+      : (m.textHtml ?? `<pre style="white-space:pre-wrap">${(m.textPlain ?? "").replace(/</g, "&lt;")}</pre>`);
+    const w = window.open("", "_blank");
+    if (!w) return;
+    w.document.write(`<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>${(m.betreff ?? "(kein Betreff)").replace(/</g, "&lt;")}</title>
+<style>body{font-family:Arial,sans-serif;max-width:800px;margin:24px auto;color:#171412}.kopf{border-bottom:2px solid #0f766e;padding-bottom:8px;margin-bottom:16px}.kopf h1{font-size:18px;color:#0f766e}.meta{font-size:12px;color:#57534e}</style>
+</head><body>
+<div class="kopf"><h1>${(m.betreff ?? "(kein Betreff)").replace(/</g, "&lt;")}</h1>
+<div class="meta"><b>Von:</b> ${(m.absenderName ? `${m.absenderName} &lt;${m.absenderAdresse}&gt;` : m.absenderAdresse ?? "—")}<br>
+<b>An:</b> ${(m.empfaenger ?? "—").replace(/</g, "&lt;")}<br>
+<b>Datum:</b> ${m.datum ? new Date(m.datum).toLocaleString("de-DE") : "—"}</div></div>
+${inhalt}
+<script>window.onload = () => setTimeout(() => window.print(), 250);</script>
+</body></html>`);
+    w.document.close();
+  };
+
 
   return (
     <div className="flex min-w-0 flex-1 flex-col rounded-lg border border-neutral-200 bg-white">
@@ -1067,58 +1532,42 @@ function MailDetail({ id, kompakt, onAntworten, onTabOeffnen, onAusklappen, onSc
           />
         )}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <Button
-            variant="outline" size="sm"
-            onClick={() => {
-              const zitatHtml = zitatBlock(m);
-              onAntworten({
-                kontoId: m.kontoId,
-                empfaenger: m.absenderAdresse ?? "",
-                betreff: m.betreff?.startsWith("Re:") ? m.betreff : `Re: ${m.betreff ?? ""}`,
-                html: `<p><br></p>${zitatHtml}`,
-                inReplyTo: m.messageId ?? null,
-                references: m.messageId ?? null,
-              });
-            }}
-          >
-            <Reply className="mr-1.5 h-4 w-4" /> Antworten
-          </Button>
-          <Button
-            variant="outline" size="sm"
-            onClick={() => {
-              const zitatHtml = zitatBlock(m);
-              const andere = (m.empfaenger ?? "")
-                .split(",")
-                .map((x: string) => x.trim())
-                .filter((x: string) => x && !x.includes("@"));
-              onAntworten({
-                kontoId: m.kontoId,
-                empfaenger: m.absenderAdresse ?? "",
-                cc: andere.join(", "),
-                betreff: m.betreff?.startsWith("Re:") ? m.betreff : `Re: ${m.betreff ?? ""}`,
-                html: `<p><br></p>${zitatHtml}`,
-                inReplyTo: m.messageId ?? null,
-                references: m.messageId ?? null,
-              });
-            }}
-            title="An Absender + alle Empfänger"
-          >
-            Allen Antworten
-          </Button>
-          <Button
-            variant="outline" size="sm"
-            onClick={() => {
-              const zitatHtml = zitatBlock(m);
-              onAntworten({
-                kontoId: m.kontoId,
-                betreff: m.betreff?.startsWith("Fwd:") ? m.betreff : `Fwd: ${m.betreff ?? ""}`,
-                html: `<p><br></p>${zitatHtml}`,
-              });
-            }}
-            title="Mail weiterleiten"
-          >
-            Weiterleiten
-          </Button>
+          <SplitButton
+            label="Antworten"
+            icon={<Reply className="mr-1.5 h-4 w-4" />}
+            onKlick={antworten}
+            eintraege={[
+              { label: "Allen antworten", onKlick: allenAntworten },
+              { label: "Weiterleiten", onKlick: weiterleiten },
+            ]}
+          />
+          <SplitButton
+            label="Drucken"
+            icon={<Printer className="mr-1.5 h-4 w-4" />}
+            onKlick={druckenPdf}
+            eintraege={[
+              { label: "Als Beleg", onKlick: () => alsBeleg.mutate({ mailId: id }, { onSuccess: (r) => setBelegOk(`Beleg #${r.belegId} angelegt`) }) },
+              { label: "Export .eml", onKlick: emlDownload },
+            ]}
+          />
+          {istNichtDeutsch(m.textPlain ?? m.textHtml ?? "") && !uebersetzung && (
+            <Button variant="outline" size="sm" disabled={fortschritt !== null} onClick={starteUebersetzung}>
+              <Languages className="mr-1.5 h-4 w-4" /> {fortschritt ? `Teil ${fortschritt.index}/${fortschritt.anzahl} …` : "Übersetzen"}
+            </Button>
+          )}
+          {uebersetzung && (
+            <div className="flex rounded-md border border-neutral-200 text-xs">
+              {(["original", "beide", "uebersetzung"] as const).map((a) => (
+                <button
+                  key={a}
+                  className={`px-2.5 py-1.5 first:rounded-l-md last:rounded-r-md ${ansicht === a ? "bg-teal-600 text-white" : "text-neutral-600 hover:bg-neutral-50"}`}
+                  onClick={() => setAnsicht(a)}
+                >
+                  {a === "original" ? "Original" : a === "beide" ? "Beide" : "Übersetzung"}
+                </button>
+              ))}
+            </div>
+          )}
           <Button
             variant="outline" size="sm"
             onClick={() => onTabOeffnen(id, m.betreff ?? "")}
@@ -1127,51 +1576,35 @@ function MailDetail({ id, kompakt, onAntworten, onTabOeffnen, onAusklappen, onSc
             <ExternalLink className="mr-1.5 h-4 w-4" /> Tab öffnen
           </Button>
           <Button
-            size="sm" variant="outline"
-            disabled={alsBeleg.isPending}
-            onClick={() => alsBeleg.mutate({ mailId: id }, { onSuccess: (r) => setBelegOk(`Beleg #${r.belegId} angelegt`) })}
-          >
-            <FileCheck2 className="mr-1.5 h-4 w-4" /> Als Beleg
-          </Button>
-          <Button
-            size="sm" variant="outline"
-            title="Drucken bzw. als PDF speichern (im Druckdialog „Als PDF speichern“ wählen)"
+            size="sm" variant="ghost"
+            className="text-red-600"
+            title="Löschen — wandert in den Notfall-Löschordner (Aufbewahrung konfigurierbar), nicht endgültig"
             onClick={() => {
-              const w = window.open("", "_blank", "width=820,height=1000");
-              if (!w) return;
-              const inhalt = m.textHtml ?? `<pre style="white-space:pre-wrap;font-family:sans-serif">${(m.textPlain ?? "").replace(/</g, "&lt;")}</pre>`;
-              w.document.write(`<!DOCTYPE html><html lang="de"><head><meta charset="utf-8"><title>${(m.betreff ?? "Mail").replace(/</g, "&lt;")}</title>
-<style>
-  body { font-family: "Helvetica Neue", Arial, sans-serif; color: #171412; margin: 32px; }
-  .kopf { border-bottom: 2px solid #0f766e; padding-bottom: 12px; margin-bottom: 18px; }
-  h1 { font-size: 19px; margin: 0 0 8px; }
-  .meta { font-size: 12.5px; color: #5b564f; line-height: 1.6; }
-  .meta b { color: #171412; }
-  @media print { body { margin: 12mm; } }
-</style></head><body>
-<div class="kopf"><h1>${(m.betreff ?? "(kein Betreff)").replace(/</g, "&lt;")}</h1>
-<div class="meta"><b>Von:</b> ${(m.absenderName ? `${m.absenderName} &lt;${m.absenderAdresse}&gt;` : m.absenderAdresse ?? "—")}<br>
-<b>An:</b> ${(m.empfaenger ?? "—").replace(/</g, "&lt;")}<br>
-<b>Datum:</b> ${m.datum ? new Date(m.datum).toLocaleString("de-DE") : "—"}</div></div>
-${inhalt}
-<script>window.onload = () => setTimeout(() => window.print(), 250);</script>
-</body></html>`);
-              w.document.close();
+              if (!window.confirm("Mail löschen? Sie wandert in den Notfall-Löschordner (Aufbewahrung konfigurierbar).")) return;
+              utils.client.postfach.mailLoeschen.mutate({ mailId: id })
+                .then(() => { utils.postfach.liste.invalidate(); utils.postfach.postfaecher.invalidate(); onSchliessen?.(); onZurueck?.(); })
+                .catch((e) => alert(`Löschen fehlgeschlagen: ${e.message}`));
             }}
           >
-            <Printer className="mr-1.5 h-4 w-4" /> Drucken / PDF
+            <Trash2 className="h-4 w-4" />
           </Button>
         </div>
+        {uebersetzungFehler && <p className="mt-1.5 text-xs text-red-600">{uebersetzungFehler}</p>}
         {belegOk && <p className="mt-2 rounded-md bg-green-50 px-3 py-1.5 text-xs text-green-800">{belegOk} — Betrag in Eingangsbelege nachtragen.</p>}
+      {m.ablageFehler && (
+        <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          <b>Hinweis:</b> Die Ablage auf dem Mailserver ist fehlgeschlagen ({m.ablageFehler}). Diese Mail liegt nur lokal vor — sie wurde aber versendet und ist nicht verloren.
+        </p>
+      )}
         {alsBeleg.error && <p className="mt-2 rounded-md bg-amber-50 px-3 py-1.5 text-xs text-amber-800">{alsBeleg.error.message}</p>}
         {m.anhaengeMeta.length > 0 && (
-          <div className="mt-2.5 flex flex-wrap gap-1.5">
+          <div className="mt-2.5 max-h-28 overflow-y-auto rounded-md border border-neutral-100 p-1.5 flex flex-wrap gap-1.5" title="Anhänge (scrollbar)">
             {m.anhaengeMeta.map((a, i) => {
               const hatInhalt = Boolean(a.postEingangId) || Boolean((a as { inhalt?: string }).inhalt);
               return (
                 <div key={i} className={`flex items-center gap-1 rounded-md border px-2 py-1 text-xs ${hatInhalt ? "cursor-pointer border-neutral-200 hover:border-teal-300 hover:bg-teal-50" : "border-neutral-200"}`}
-                  onClick={() => hatInhalt && anhangLaden(i)}
-                  title={hatInhalt ? "Anhang öffnen/herunterladen" : "Anhang (nur Metadaten)"}
+                  onClick={() => hatInhalt && anhangVorschau(i)}
+                  title={hatInhalt ? "Anhang-Vorschau öffnen" : "Anhang (nur Metadaten)"}
                 >
                   <Paperclip className="h-3 w-3 text-neutral-500" />
                   <span className="max-w-32 truncate">{a.name}</span>
@@ -1191,14 +1624,176 @@ ${inhalt}
           </div>
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-3.5">
-        {m.textHtml ? (
-          <iframe sandbox="" title="Mail-Inhalt" srcDoc={m.textHtml} className="h-full min-h-[380px] w-full rounded-md border border-neutral-100" />
-        ) : (
-          <pre className="whitespace-pre-wrap font-sans text-sm text-neutral-800">{(m.textPlain ?? "").replace(/\t/g, "    ") || "(kein Text)"}</pre>
+      {/* #128.1: iCalendar-Terminmail lesbar machen (Outlook-Einladung/-Absage) */}
+      <ICalKarte mailId={id} textPlain={m.textPlain} textHtml={m.textHtml} anhaenge={m.anhaengeMeta} onTermin={(n) => terminAnlegen.mutate(n)} />
+
+      {/* #128.6: Bilderblocker — externe Bilder blockiert bis „Bilder laden" */}
+      {m.textHtml && (() => {
+        const hatExterneBilder = /<img[^>]*src=["']https?:\/\//i.test(m.textHtml);
+        if (!hatExterneBilder) return null;
+        const freigegeben = (JSON.parse(localStorage.getItem("mail-bilder-absender") ?? "[]") as string[]).includes(m.absenderAdresse ?? "");
+
+        if (bilderErlaubt || freigegeben) return null;
+        return (
+          <div className="mx-3.5 mb-2 flex flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <span>Diese Mail enthält externe Bilder (blockiert aus Sicherheitsgründen).</span>
+            <button className="font-medium text-teal-700 hover:underline" onClick={() => setBilderErlaubt(true)}>Bilder laden</button>
+            <button
+              className="text-neutral-500 hover:underline"
+              onClick={() => {
+                const liste = JSON.parse(localStorage.getItem("mail-bilder-absender") ?? "[]") as string[];
+                if (m.absenderAdresse && !liste.includes(m.absenderAdresse)) {
+                  liste.push(m.absenderAdresse);
+                  localStorage.setItem("mail-bilder-absender", JSON.stringify(liste));
+                }
+                setBilderErlaubt(true);
+              }}
+            >
+              immer von diesem Absender laden
+            </button>
+          </div>
+        );
+      })()}
+
+      <div className="relative min-h-0 flex-1 overflow-y-auto p-3.5">
+        {ansicht === "beide" && uebersetzung ? (
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="min-w-0">
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-neutral-400">Original</p>
+              {originalKoerper}
+            </div>
+            <div className="min-w-0 border-l border-neutral-200 pl-3">
+              <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-teal-600">
+                Übersetzung {fortschritt ? `(Teil ${fortschritt.index}/${fortschritt.anzahl} läuft …)` : ""}
+              </p>
+              <pre className="whitespace-pre-wrap font-sans text-sm text-neutral-800">{uebersetzung.text}</pre>
+            </div>
+          </div>
+        ) : ansicht === "uebersetzung" && uebersetzung ? (
+          <div>
+            <div className="mb-3 inline-flex items-center gap-2 rounded-full bg-teal-50 px-3 py-1 text-xs text-teal-800">
+              <Languages className="h-3.5 w-3.5" /> automatisch übersetzt (lokale Instanz){gekuerzt ? " · Text gekürzt (sehr lange Mail)" : ""}
+              <button className="ml-2 text-teal-600 hover:underline" onClick={starteUebersetzung} disabled={fortschritt !== null}>
+                {fortschritt ? `Teil ${fortschritt.index}/${fortschritt.anzahl} …` : "neu übersetzen"}
+              </button>
+            </div>
+            <pre className="whitespace-pre-wrap font-sans text-sm text-neutral-800">{uebersetzung.text}</pre>
+          </div>
+        ) : originalKoerper}
+        {fortschritt && ansicht !== "beide" && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/80">
+            <div className="flex items-center gap-2 rounded-lg border border-teal-200 bg-white px-4 py-2 text-sm text-teal-800 shadow-lg">
+              <RefreshCw className="h-4 w-4 animate-spin" /> Teil {fortschritt.index}/{fortschritt.anzahl} wird übersetzt …
+            </div>
+          </div>
         )}
       </div>
+
+      {/* #128.2 + v1.21.5: Anhangsvorschau-Overlay (gemeinsame Komponente, auch Office) */}
+      {vorschau && (
+        <AnhangVorschauDialog
+          dateiname={vorschau.name}
+          mime={vorschau.mime}
+          base64={vorschau.base64}
+          onSchliessen={() => setVorschau(null)}
+        />
+      )}
     </div>
 
+  );
+}
+
+/* #128.1: iCalendar-Karte (Outlook-Terminmails: Einladung/Absage/Änderung) */
+function ICalKarte({ mailId, textPlain, textHtml, anhaenge, onTermin }: {
+  mailId: number;
+  textPlain: string | null;
+  textHtml: string | null;
+  anhaenge: { name?: string; mime?: string; inhalt?: string }[];
+  onTermin: (n: { datum: string; startZeit?: string | null; endZeit?: string | null; titel: string; beschreibung?: string | null; mailId?: number | null }) => void;
+}) {
+  const utils = trpc.useUtils();
+  const [daten, setDaten] = useState<import("../../api/lib/icalParse").ICalDaten | null>(null);
+  const [ok, setOk] = useState(false);
+
+  useEffect(() => {
+    let aktiv = true;
+    void (async () => {
+      const { enthaeltICal, parseICal } = await import("../../api/lib/icalParse");
+      // iCal kann im Text ODER als text/calendar-Anhang stecken
+      let roh: string | null = null;
+      if (textPlain && /BEGIN:VCALENDAR/i.test(textPlain)) roh = textPlain;
+      else if (textHtml && /BEGIN:VCALENDAR/i.test(textHtml)) {
+        const div = document.createElement("div");
+        div.innerHTML = textHtml;
+        roh = div.textContent ?? null;
+      }
+      if (!roh) {
+        // v1.21.9: Kalender-Teile heißen oft nur „anhang" und tragen keinen sauberen
+        // MIME-Typ — deshalb Kandidaten auch per Inhalt sniffen (BEGIN:VCALENDAR)
+        const kandidaten = anhaenge
+          .map((a, i) => ({ a, i }))
+          .filter(({ a }) =>
+            a.mime === "text/calendar" || a.mime === "application/ics" || a.mime === "text/ical" ||
+            (a.name ?? "").toLowerCase().endsWith(".ics") ||
+            (a.mime?.startsWith("text/") || a.mime === "application/octet-stream" || !a.mime),
+          );
+        for (const { a, i } of kandidaten) {
+          const meta = a as { inhalt?: string };
+          let rohBytes: string | null = meta.inhalt ?? null;
+          if (!rohBytes) {
+            const r = await utils.postfach.anhang.fetch({ mailId, index: i }).catch(() => null);
+            rohBytes = r?.base64 ?? null;
+          }
+          if (rohBytes) {
+            const dekodiert = new TextDecoder("utf-8", { fatal: false }).decode(Uint8Array.from(atob(rohBytes), (c) => c.charCodeAt(0)));
+            if (/BEGIN:VCALENDAR/i.test(dekodiert)) { roh = dekodiert; break; }
+          }
+          if (!aktiv) return;
+        }
+      }
+      if (aktiv && roh && enthaeltICal(roh, anhaenge)) setDaten(parseICal(roh));
+    })();
+    return () => { aktiv = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mailId, textPlain, textHtml]);
+
+  if (!daten || daten.events.length === 0) return null;
+  const absage = daten.methode === "CANCEL";
+  return (
+    <div className={`mx-3.5 mb-3 rounded-lg border p-3 ${absage ? "border-red-200 bg-red-50/60" : "border-teal-200 bg-teal-50/60"}`}>
+      <div className="mb-1.5 flex items-center gap-2">
+        <Badge variant={absage ? "destructive" : "default"}>{absage ? "Termin-Absage" : "Termin-Einladung"}</Badge>
+        <span className="text-xs text-neutral-500">iCalendar</span>
+      </div>
+      {daten.events.map((e, i) => (
+        <div key={i} className="mb-1.5 text-sm">
+          <b>{e.titel}</b>
+          <div className="text-xs text-neutral-600">
+            {e.beginn}{e.ende ? ` – ${e.ende}` : ""}{e.ort ? ` · ${e.ort}` : ""}
+          </div>
+          {!absage && !ok && (
+            <Button
+              size="sm" variant="outline" className="mt-1.5 h-7 text-xs"
+              onClick={() => {
+                const m = e.beginn.match(/^(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?/);
+                const ende = e.ende?.match(/^(\d{4}-\d{2}-\d{2})(?: (\d{2}:\d{2}))?/);
+                onTermin({
+                  datum: m ? m[1] : heuteLokal(),
+                  startZeit: m?.[2] ?? null,
+                  endZeit: ende?.[2] ?? null,
+                  titel: e.titel,
+                  beschreibung: `Aus Mail #${mailId}${e.ort ? ` · Ort: ${e.ort}` : ""}`,
+                  mailId,
+                });
+                setOk(true);
+              }}
+            >
+              In Kalender übernehmen
+            </Button>
+          )}
+          {ok && <span className="ml-2 text-xs text-teal-700">✓ im Kalender</span>}
+        </div>
+      ))}
+    </div>
   );
 }

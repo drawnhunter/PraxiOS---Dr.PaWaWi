@@ -3,7 +3,7 @@
 // als Dokumente im Post Manager an. Laeuft nur in Produktion (Start in boot.ts).
 import { ImapFlow } from "imapflow";
 import { simpleParser } from "mailparser";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { getDb } from "./queries/connection";
 import { emailKonten, mailMails, postEingang } from "@db/schema";
 import { entschluesseln } from "./lib/secrets";
@@ -33,6 +33,9 @@ async function speichereMail(
     mime: mimeAusName(a.filename || "anhang", a.contentType),
     groesse: a.size ?? a.content?.length ?? 0,
     postEingangId: null as number | null,
+    // v1.21.10: kleine Anhänge (Kalender, Text, ics …) komplett lokal vorhalten —
+    // ohne Inhalt kann weder die Termin-Karte noch die Vorschau/der Export lesen
+    ...(a.content && a.content.length <= 262144 ? { inhalt: a.content.toString("base64") } : {}),
   }));
   const [{ id }] = await db
     .insert(mailMails)
@@ -57,9 +60,23 @@ async function speichereMail(
       // Datum niemals null: Header-Date → IMAP-Envelope → Jetzt (alte Papierkorb-Mails
       // haben oft keinen lesbaren Date-Header, Zeitreihen brauchen aber einen Wert)
       datum: geparst.date ?? umschlagDatum ?? new Date(),
-      textPlain: geparst.text ? geparst.text.slice(0, 4_000_000) : null,
+      // v1.21.9: reine Kalender-Mails haben keinen Textkörper — dann den
+      // text/calendar-Teil als textPlain ablegen (Vorschau/Suche/ICalKarte greift)
+      textPlain: geparst.text
+        ? geparst.text.slice(0, 4_000_000)
+        : (() => {
+            if (geparst.html) return null;
+            const cal = (geparst.attachments ?? []).find((a) =>
+              a.contentType === "text/calendar" ||
+              (a.content && a.content.length < 65536 && a.content.toString("utf-8").includes("BEGIN:VCALENDAR")),
+            );
+            return cal?.content ? cal.content.toString("utf-8").slice(0, 200_000) : null;
+          })(),
       textHtml: typeof geparst.html === "string" ? geparst.html.slice(0, 4_000_000) : null,
       anhaenge: JSON.stringify(anhaenge),
+      // Nach einem Move ohne UIDPLUS/Message-ID importiert der Sync die Mail neu.
+      // Der Importzeitpunkt ist dann der beste verfügbare Retentions-Anker.
+      geloeschtAm: ordner === NOTFALL_ORDNER ? new Date() : null,
     })
     .$returningId();
   // Webhook: mail.neu (fire-and-forget; absenderAdresse unmaskiert — Server-intern)
@@ -153,12 +170,35 @@ async function rufeOrdnerAb(
   let importiert = 0;
   const lock = await client.getMailboxLock(ordner);
   try {
+    const dbW = getDb();
+    const { and: andW, eq: eqW, sql: sqlW } = await import("drizzle-orm");
+
+    // UIDVALIDITY-Wache (#98): Hat der Server die UIDs des Fachs neu vergeben,
+    // sind unsere lokalen Zeilen (kontoId+ordner+uid) Kollisionen in spe — Cache
+    // dieses Fachs invalidieren und vollständig neu befüllen.
+    const mailbox = (await client.mailboxOpen(ordner)) as unknown as { uidValidity?: bigint | number } | undefined;
+    const aktuell = mailbox?.uidValidity !== undefined ? Number(mailbox.uidValidity) : null;
+    if (aktuell !== null) {
+      const karte = konto.uidvaliditaet ? (JSON.parse(konto.uidvaliditaet) as Record<string, number>) : {};
+      const bekannt = karte[ordner];
+      if (bekannt !== undefined && bekannt !== aktuell) {
+        const [geloescht] = await dbW.execute(
+          sqlW`DELETE FROM mail_mails WHERE konto_id = ${konto.id} AND ordner = ${ordner}`,
+        ) as unknown as [{ affectedRows?: number }, unknown];
+        console.warn(
+          `[imap] ${konto.name}: UIDVALIDITY ${bekannt} → ${aktuell} in ${ordner} — Cache invalidiert (${geloescht?.affectedRows ?? "?"} Zeilen), Backfill neu`,
+        );
+      }
+      if (bekannt !== aktuell) {
+        karte[ordner] = aktuell;
+        await dbW.update(emailKonten).set({ uidvaliditaet: JSON.stringify(karte) }).where(eqW(emailKonten.id, konto.id));
+      }
+    }
+
     // Lückenloser Backfill per Wasserzeichen: neue Mails (UID > max bekannt) zuerst,
     // dann wandert das Fenster Lauf für Lauf in die Vergangenheit (UID < min bekannt),
     // bis der Ordner komplett ist. Dedup macht Wiederholungen kostenlos.
     const uids: number[] = ((await client.search({}, { uid: true })) as number[] | false) || [];
-    const dbW = getDb();
-    const { and: andW, eq: eqW, sql: sqlW } = await import("drizzle-orm");
     const [wm] = await dbW
       .select({
         minUid: sqlW<number | null>`MIN(${mailMails.uid})`,
@@ -306,6 +346,58 @@ export async function synchronisiereKonto(id: number, nurOrdner: string | null =
 // ── Postfach-Ordner verwalten (Agent: Struktur aufbauen/sortieren) ─────────
 const SYSTEM_ORDNER = /^(inbox|gesendet|gesendete objekte|sent|entwürfe|drafts|papierkorb|trash|spam|junk|archiv|archive)$/i;
 
+/** Echte IMAP-Fehlermeldung extrahieren (imapflow: Server-Antwort steckt in response/responseText). */
+function besteFehlermeldung(e: unknown): string {
+  const x = e as { response?: string; responseText?: string; message?: string } | null;
+  const roh = x?.response || x?.responseText || x?.message || String(e);
+  return String(roh).replace(/\s+/g, " ").slice(0, 300);
+}
+
+/** Modified-UTF-7 (IMAP) → Unicode — für Ordnernamen wie 'Vertr&AOk-ge' → 'Verträge'. */
+export function utf7Dekodieren(s: string): string {
+  return s.replace(/&([A-Za-z0-9+,]*)-/g, (_m, p1: string) => {
+    try {
+      const b64 = p1.replace(/,/g, "/");
+      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+      return Buffer.from(padded, "base64").toString("utf16le");
+    } catch {
+      return _m;
+    }
+  });
+}
+
+/** Name aus der Server-Ordnerliste finden — tolerant gegenüber Trailing-Spaces (Kasserver #94). */
+function findeOrdnerName(liste: string[], gesucht: string): string | null {
+  const g = gesucht.trim();
+  return liste.find((o) => o === gesucht) ?? liste.find((o) => o.trim() === g) ?? null;
+}
+
+/** Nach IMAP-MOVE ist die Quell-UID ungültig. UIDPLUS liefert das Mapping;
+ *  ohne UIDPLUS wird die Message-ID im Zielordner gesucht. */
+async function ermittleZielUid(
+  client: ImapFlow,
+  ergebnis: { uidMap?: Map<number, number> } | false,
+  quellUid: number,
+  zielOrdner: string,
+  messageId: string | null,
+): Promise<number | null> {
+  const { uidAusMoveErgebnis } = await import("./lib/mailVerschieben");
+  const gemappt = uidAusMoveErgebnis(ergebnis, quellUid);
+  if (gemappt) return gemappt;
+  if (!messageId) return null;
+  const lock = await client.getMailboxLock(zielOrdner);
+  try {
+    const treffer = await client.search({ header: { "message-id": messageId } }, { uid: true });
+    if (!Array.isArray(treffer)) return null;
+    const gueltig = treffer.filter((uid) => Number.isSafeInteger(uid) && uid > 0);
+    // Bei mehreren Kopien ist die gerade verschobene Mail nicht zuverlässig
+    // bestimmbar. Lieber neu synchronisieren als später eine fremde UID zu löschen.
+    return gueltig.length === 1 ? gueltig[0] : null;
+  } finally {
+    lock.release();
+  }
+}
+
 async function mitKontoClient<T>(
   kontoId: number,
   aktion: (client: ImapFlow, konto: typeof emailKonten.$inferSelect) => Promise<T>,
@@ -326,20 +418,21 @@ async function mitKontoClient<T>(
     return { ok: true, daten };
   } catch (e) {
     try { await client.logout(); } catch { /* ok */ }
-    return { ok: false, fehler: e instanceof Error ? e.message.slice(0, 300) : String(e) };
+    return { ok: false, fehler: besteFehlermeldung(e) };
   }
 }
 
 async function ordnerListeAktualisieren(konto: typeof emailKonten.$inferSelect): Promise<string[]> {
   const r = await mitKontoClient(konto.id, async (client) => {
     const boxen = await client.list();
-    return boxen.map((b) => b.path).filter(Boolean);
+    // mUTF-7 dekodieren, damit Umlaut-Fächer in DB/UI sauber ankommen (#94)
+    return boxen.map((b) => (b.path ? utf7Dekodieren(b.path) : b.path)).filter(Boolean);
   });
   if (r.ok && r.daten) {
     await getDb().update(emailKonten).set({ ordnerListe: JSON.stringify(r.daten) }).where(eq(emailKonten.id, konto.id));
     return r.daten;
   }
-  return konto.ordnerListe ? (JSON.parse(konto.ordnerListe) as string[]) : [];
+  return konto.ordnerListe ? (JSON.parse(konto.ordnerListe) as string[]).map(utf7Dekodieren) : [];
 }
 
 export async function erstelleOrdner(kontoId: number, name: string): Promise<{ ok: boolean; fehler?: string }> {
@@ -355,12 +448,26 @@ export async function benenneOrdnerUm(kontoId: number, alt: string, neu: string)
   if (SYSTEM_ORDNER.test(alt)) return { ok: false, fehler: `System-Ordner „${alt}" kann nicht umbenannt werden.` };
   if (!neu.trim() || neu.length > 120) return { ok: false, fehler: "Ungültiger neuer Name." };
   const r = await mitKontoClient(kontoId, async (client, konto) => {
-    await client.mailboxRename(alt, neu.trim());
-    // Lokale Mails umhängen, damit nichts „verschwindet"
+    const roheBoxen = await client.list();
+    const boxen = roheBoxen.map((b) => (b.path ? utf7Dekodieren(b.path) : b.path)).filter(Boolean);
+    const echt = findeOrdnerName(boxen, alt);
+    if (!echt) throw new Error(`Ordner „${alt}" existiert auf dem Server nicht (vorhanden: ${boxen.join(", ")})`);
+    const trenner = roheBoxen.find((b) => utf7Dekodieren(b.path) === echt)?.delimiter ?? "/";
+    await client.mailboxRename(echt, neu.trim());
+    // IMAP benennt Unterfächer mit um. Lokal werden exakt dieses Fach und nur
+    // echte Hierarchie-Nachkommen aktualisiert — keine LIKE-/Wildcard-Treffer.
     const { mailMails } = await import("@db/schema");
-    const { and } = await import("drizzle-orm");
-    await getDb().update(mailMails).set({ ordner: neu.trim() })
-      .where(and(eq(mailMails.kontoId, kontoId), eq(mailMails.ordner, alt)));
+    const db = getDb();
+    const lokale = await db
+      .select({ id: mailMails.id, ordner: mailMails.ordner })
+      .from(mailMails)
+      .where(eq(mailMails.kontoId, kontoId));
+    for (const zeile of lokale) {
+      if (zeile.ordner !== echt && !zeile.ordner.startsWith(`${echt}${trenner}`)) continue;
+      await db.update(mailMails)
+        .set({ ordner: `${neu.trim()}${zeile.ordner.slice(echt.length)}` })
+        .where(eq(mailMails.id, zeile.id));
+    }
     await ordnerListeAktualisieren(konto);
   });
   return { ok: r.ok, fehler: r.fehler };
@@ -369,10 +476,108 @@ export async function benenneOrdnerUm(kontoId: number, alt: string, neu: string)
 export async function loescheOrdner(kontoId: number, name: string): Promise<{ ok: boolean; fehler?: string }> {
   if (SYSTEM_ORDNER.test(name)) return { ok: false, fehler: `System-Ordner „${name}" kann nicht gelöscht werden.` };
   const r = await mitKontoClient(kontoId, async (client, konto) => {
-    await client.mailboxDelete(name);
+    const boxen = (await client.list()).map((b) => (b.path ? utf7Dekodieren(b.path) : b.path)).filter(Boolean);
+    const echt = findeOrdnerName(boxen, name);
+    if (!echt) throw new Error(`Ordner „${name}" existiert auf dem Server nicht.`);
+    // Erst expunge (gelöschte Mails endgültig entfernen), dann löschen (#94: 409 nach Move)
+    try {
+      const lock = await client.getMailboxLock(echt);
+      try { await (client as unknown as { run: (cmd: string) => Promise<unknown> }).run("EXPUNGE"); } finally { lock.release(); }
+    } catch { /* nicht jedes Fach erlaubt Expunge — Löschen trotzdem versuchen */ }
+    await client.mailboxDelete(echt);
+    // Nur dieses eine Fach lokal aufräumen; Wildcards und Präfixe sind tabu.
+    const { mailMails } = await import("@db/schema");
+    await getDb().delete(mailMails).where(and(eq(mailMails.kontoId, kontoId), eq(mailMails.ordner, echt)));
     await ordnerListeAktualisieren(konto);
   });
   return { ok: r.ok, fehler: r.fehler };
+}
+
+export const NOTFALL_ORDNER = "Notfall-Loeschung";
+
+/** Notfall-Loeschordner (Bus #104): Mail verschieben statt loeschen; Bereinigung nach X h. */
+export async function loescheMailNotfall(mailId: number): Promise<{ ok: boolean; fehler?: string; modus: string }> {
+  const db = getDb();
+  const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, mailId) });
+  if (!m) return { ok: false, fehler: "Mail nicht gefunden.", modus: "—" };
+  const einst = await db.query.companySettings.findFirst();
+  const aktiv = einst?.notfallOrdnerAktiv ?? true;
+  if (!aktiv) {
+    // Deaktiviert: hartes Loeschen (Server + lokal)
+    const r = await mitKontoClient(m.kontoId, async (client) => {
+      const lock = await client.getMailboxLock(m.ordner);
+      try {
+        await client.messageDelete(String(m.uid), { uid: true });
+        await (client as unknown as { run: (cmd: string) => Promise<unknown> }).run("EXPUNGE");
+      } finally { lock.release(); }
+    });
+    if (!r.ok) return { ...r, modus: "hart" };
+    await db.delete(mailMails).where(eq(mailMails.id, mailId));
+    return { ok: true, modus: "hart (Notfall-Ordner aus)" };
+  }
+  // Aktiv: Verschieben in den Notfall-Ordner (Ordner bei Bedarf anlegen)
+  const verschobenAm = new Date();
+  const r = await mitKontoClient(m.kontoId, async (client, konto) => {
+    try { await client.mailboxCreate(NOTFALL_ORDNER); } catch { /* existiert schon */ }
+    let ergebnis: { uidMap?: Map<number, number> } | false = false;
+    const lock = await client.getMailboxLock(m.ordner);
+    try {
+      ergebnis = await client.messageMove(String(m.uid), NOTFALL_ORDNER, { uid: true });
+    } finally { lock.release(); }
+    const zielUid = await ermittleZielUid(client, ergebnis, m.uid, NOTFALL_ORDNER, m.messageId);
+    await ordnerListeAktualisieren(konto);
+    return zielUid;
+  });
+  if (!r.ok) return { ...r, modus: "notfall" };
+  const { verschiebeMailLokal } = await import("./lib/mailVerschieben");
+  const lokal = await verschiebeMailLokal(m, NOTFALL_ORDNER, {
+    uid: r.daten ?? null,
+    geloeschtAm: verschobenAm,
+  });
+  if (!lokal.ok) {
+    // Die Server-Mail ist bereits verschoben. Eine lokale Zeile mit alter UID darf
+    // nicht bestehen bleiben, weil sie sonst später fremde Mails löschen könnte.
+    await db.delete(mailMails).where(eq(mailMails.id, mailId)).catch(() => undefined);
+    return { ok: false, fehler: `IMAP-Verschiebung erfolgt, lokale Aktualisierung fehlgeschlagen: ${lokal.fehler}`, modus: "notfall" };
+  }
+  return {
+    ok: true,
+    modus: lokal.synchronisationNoetig ? "notfall (lokaler Neu-Sync erforderlich)" : "notfall",
+  };
+}
+
+/** Bereinigung: Mails im Notfall-Ordner, aelter als notfallStunden → endgueltig loeschen. */
+export async function notfallBereinigen(): Promise<number> {
+  const db = getDb();
+  const einst = await db.query.companySettings.findFirst();
+  if (!einst?.notfallOrdnerAktiv) return 0;
+  const stunden = einst.notfallStunden ?? 24;
+  const schwelle = new Date(Date.now() - stunden * 3600_000);
+  const { isNotNull, lt } = await import("drizzle-orm");
+  const alte = await db
+    .select()
+    .from(mailMails)
+    .where(and(
+      eq(mailMails.ordner, NOTFALL_ORDNER),
+      isNotNull(mailMails.geloeschtAm),
+      lt(mailMails.geloeschtAm, schwelle),
+    ));
+  let geloescht = 0;
+  for (const m of alte) {
+    const r = await mitKontoClient(m.kontoId, async (client) => {
+      const lock = await client.getMailboxLock(NOTFALL_ORDNER);
+      try {
+        await client.messageDelete(String(m.uid), { uid: true });
+        await (client as unknown as { run: (cmd: string) => Promise<unknown> }).run("EXPUNGE");
+      } finally { lock.release(); }
+    });
+    if (r.ok) {
+      await db.delete(mailMails).where(eq(mailMails.id, m.id));
+      geloescht++;
+    }
+  }
+  if (geloescht > 0) console.log(`[notfall] ${geloescht} Mail(s) endgueltig geloescht (aelter als ${stunden} h)`);
+  return geloescht;
 }
 
 /** Mail per IMAP-MOVE in einen anderen Ordner verschieben (Server bleibt Wahrheit). */
@@ -381,7 +586,8 @@ export async function verschiebeMail(
   quellOrdner: string,
   uid: number,
   zielOrdner: string,
-): Promise<{ ok: boolean; fehler?: string }> {
+  messageId?: string | null,
+): Promise<{ ok: boolean; fehler?: string; uid?: number | null }> {
   const konto = await getDb().query.emailKonten.findFirst({ where: eq(emailKonten.id, kontoId) });
   if (!konto) return { ok: false, fehler: "Konto nicht gefunden." };
   const passwort = entschluesseln(konto.passwortEnc);
@@ -393,14 +599,16 @@ export async function verschiebeMail(
   });
   try {
     await client.connect();
+    let ergebnis: { uidMap?: Map<number, number> } | false = false;
     const lock = await client.getMailboxLock(quellOrdner);
     try {
-      await client.messageMove(String(uid), zielOrdner, { uid: true });
+      ergebnis = await client.messageMove(String(uid), zielOrdner, { uid: true });
     } finally {
       lock.release();
     }
+    const zielUid = await ermittleZielUid(client, ergebnis, uid, zielOrdner, messageId ?? null);
     await client.logout();
-    return { ok: true };
+    return { ok: true, uid: zielUid };
   } catch (e) {
     try { await client.logout(); } catch { /* ok */ }
     return { ok: false, fehler: e instanceof Error ? e.message.slice(0, 300) : String(e) };
@@ -507,4 +715,49 @@ export function starteImapDienst(): void {
     setInterval(() => void tick(), 60 * 1000);
   }, 15 * 1000);
   console.log("[imap] E-Mail-Abruf-Dienst gestartet (minuetlicher Takt)");
+}
+
+/**
+ * Anhang-Inhalt on-demand vom IMAP-Server nachladen (v1.21.10) — für Mails aus der
+ * Zeit vor dem Inline-Speichern. Schreibt den Inhalt ins Meta zurück (persistiert),
+ * danach ist er lokal verfügbar (Termin-Karte, Vorschau, .eml-Export).
+ */
+export async function ladeAnhangInhalt(
+  mailId: number,
+  index: number,
+): Promise<{ base64: string; dateiname: string; mime: string } | null> {
+  const db = getDb();
+  const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, mailId) });
+  if (!m?.anhaenge) return null;
+  const meta = JSON.parse(m.anhaenge) as { name: string; mime: string; inhalt?: string }[];
+  const eintrag = meta[index];
+  if (!eintrag) return null;
+  if (eintrag.inhalt) return { base64: eintrag.inhalt, dateiname: eintrag.name, mime: eintrag.mime };
+
+  const konto = await db.query.emailKonten.findFirst({ where: eq(emailKonten.id, m.kontoId) });
+  if (!konto) return null;
+  const passwort = entschluesseln(konto.passwortEnc);
+  if (!passwort) return null;
+  const client = new ImapFlow({
+    host: konto.host, port: konto.port, secure: konto.tls,
+    auth: { user: konto.benutzer, pass: passwort },
+    logger: false, socketTimeout: 30000, greetingTimeout: 15000,
+  });
+  try {
+    await client.connect();
+    await client.mailboxOpen(m.ordner);
+    const nachricht = (await client.fetchOne(m.uid, { source: true }, { uid: true })) as { source?: Buffer } | false;
+    if (!nachricht || !nachricht.source) return null;
+    const geparst = await simpleParser(nachricht.source);
+    const a = geparst.attachments?.[index];
+    if (!a?.content) return null;
+    const base64 = a.content.toString("base64");
+    meta[index].inhalt = base64;
+    await db.update(mailMails).set({ anhaenge: JSON.stringify(meta) }).where(eq(mailMails.id, mailId));
+    return { base64, dateiname: eintrag.name, mime: mimeAusName(eintrag.name, a.contentType) };
+  } catch {
+    return null;
+  } finally {
+    try { await client.logout(); } catch { /* ok */ }
+  }
 }

@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 // ── PraxiOS: Geteilte Abrechnungs-Engine (Plan → Rechnungsentwurf) ─────────
 // Kapselt Katalog-Auflösung (Produkt-ID direkt oder Namens-Matching),
 // Preislogik (Kondition > EK § 10 / VK GOÄ), Abschnitte, GoBD-Entwurf und
@@ -267,7 +268,7 @@ export async function erstelleEntwurfAusEintraegen(
   const zielTage = patient.zahlungszielTage ?? settings?.standardZahlungsziel ?? 14;
   const faellig = new Date(heute);
   faellig.setDate(faellig.getDate() + zielTage);
-  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const fmt = (d: Date) => datumBerlin(d);
 
   const [re] = await db
     .insert(invoices)

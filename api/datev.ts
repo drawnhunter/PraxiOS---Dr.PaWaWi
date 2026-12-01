@@ -19,9 +19,15 @@ export interface DatevBuchung {
   buchungstext: string;
   /** Brutto-Anteil dieses Steuersatzes in Cent, negativ bei Gutschrift */
   betragCent: number;
+  /** Explizite Buchungsrichtung für direkte Bankbuchungen; sonst aus dem Vorzeichen. */
+  sh?: "S" | "H";
   ustSatz: number;
   /** Abweichende Zeile (z. B. Eingangsrechnung): Konto/Gegenkonto/BU direkt */
   direkt?: { konto: string; gegenkonto: string; bu: string };
+  /** Dateiname des Belegs im Beleg-ZIP (Beleginfo-Spalten) */
+  belegDatei?: string;
+  /** GUID fuer die Beleglink-Verknuepfung (DATEV XML-Schnittstelle: document.xml) */
+  belegGuid?: string;
 }
 
 function feld(v: string): string {
@@ -106,7 +112,7 @@ export function erzeugeBuchungsstapel(
     const gegenkonto = b.direkt ? b.direkt.gegenkonto : konto;
     const sollKonto = b.direkt ? b.direkt.konto : String(b.debitornummer);
     const bu = b.direkt ? b.direkt.bu : b.ustSatz === 19 ? "3" : b.ustSatz === 7 ? "2" : "";
-    const sh = b.betragCent >= 0 ? "S" : "H";
+    const sh = b.sh ?? (b.betragCent >= 0 ? "S" : "H");
     const basis = [
       zahl(b.betragCent),
       feld(sh),
@@ -124,6 +130,14 @@ export function erzeugeBuchungsstapel(
       feld(b.buchungstext.slice(0, 60)),
     ];
     while (basis.length < SPALTEN_ANZAHL) basis.push("");
+    // Beleglink (Spalte 20): BEDI "<guid>" — Verknuepfung zur document.xml
+    // im Beleg-ZIP (DATEV XML-Schnittstelle online, Belegtransfer)
+    if (b.belegGuid) basis[19] = feld(`BEDI "${b.belegGuid}"`);
+    // Beleginfo (Spalten 21/22): Verweis auf die Datei im Beleg-ZIP (Belegbilder)
+    if (b.belegDatei) {
+      basis[20] = feld("Datei");
+      basis[21] = feld(b.belegDatei);
+    }
     return basis.join(";");
   });
 

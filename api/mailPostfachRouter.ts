@@ -5,7 +5,7 @@ import { z } from "zod";
 import { authedQuery, createRouter } from "./middleware";
 import { getDb } from "./queries/connection";
 import { mailMails, emailKonten, postEingang } from "@db/schema";
-import { and, asc, desc, eq, like, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, like, or, sql, type SQLWrapper } from "drizzle-orm";
 
 /** Sichtbare Konto-IDs des Benutzers (users.mailKontoIds JSON; null = alle). */
 async function sichtbareKontoIds(user: { id?: number } | undefined): Promise<number[] | null> {
@@ -26,6 +26,27 @@ async function pruefeSichtbarkeit(user: { id?: number } | undefined, kontoId: nu
   if (ids && !ids.includes(kontoId)) {
     throw new Error("Dieses Postfach ist für deinen Benutzer nicht freigegeben.");
   }
+}
+
+function kontoBedingung(spalte: SQLWrapper, ids: number[] | null) {
+  if (!ids) return null;
+  // inArray wirft bei leeren Arrays; ohne Freigabe ist die korrekte Menge leer.
+  return ids.length > 0 ? inArray(spalte, ids) : sql`1 = 0`;
+}
+
+async function pruefeEntwurfSichtbarkeit(user: { id?: number } | undefined, kontoId: number | null): Promise<void> {
+  const ids = await sichtbareKontoIds(user);
+  if (ids && (kontoId === null || !ids.includes(kontoId))) {
+    throw new Error("Dieser Entwurf gehört zu keinem für dich freigegebenen Postfach.");
+  }
+}
+
+async function ladeEntwurfSichtbar(id: number, user: { id?: number } | undefined) {
+  const { mailEntwuerfe } = await import("@db/schema");
+  const entwurf = await getDb().query.mailEntwuerfe.findFirst({ where: eq(mailEntwuerfe.id, id) });
+  if (!entwurf) throw new Error("Entwurf nicht gefunden.");
+  await pruefeEntwurfSichtbarkeit(user, entwurf.kontoId);
+  return entwurf;
 }
 
 function metaLesen(anhaenge: string | null): { name: string; mime: string; groesse: number; postEingangId: number | null }[] {
@@ -53,7 +74,7 @@ export const mailPostfachRouter = createRouter({
           ungelesen: sql<string>`SUM(CASE WHEN ${mailMails.gelesen} = 0 THEN 1 ELSE 0 END)`,
         })
         .from(mailMails)
-        .where(eq(mailMails.kontoId, k.id))
+        .where(and(eq(mailMails.kontoId, k.id), isNull(mailMails.geloeschtAm)))
         .groupBy(mailMails.ordner);
       // Entdeckte Fächer (ordnerListe) mit einblenden — auch ohne Mails darin
       const stats = new Map(ordner.map((o) => [o.ordner, { anzahl: Number(o.anzahl), ungelesen: Number(o.ungelesen) }]));
@@ -69,6 +90,10 @@ export const mailPostfachRouter = createRouter({
         aktiv: k.aktiv,
         letzterAbruf: k.letzterAbruf,
         letzterFehler: k.letzterFehler,
+        signaturNeu: k.signaturNeu ?? null,
+        signaturAntwort: k.signaturAntwort ?? null,
+        signaturAktiv: k.signaturAktiv,
+        signaturPosition: k.signaturPosition,
         ordner: ordnerNamen.map((name) => ({
           name,
           anzahl: stats.get(name)?.anzahl ?? 0,
@@ -101,8 +126,14 @@ export const mailPostfachRouter = createRouter({
       if (input.kontoId) await pruefeSichtbarkeit(ctx.user, input.kontoId);
       const sichtbar = await sichtbareKontoIds(ctx.user);
       const bedingungen = [];
+      let relevanz: ReturnType<typeof sql> | null = null;
+      // v1.21.7: Papierkorb-Einträge tauchen in der normalen Liste nie auf
+      bedingungen.push(isNull(mailMails.geloeschtAm));
       if (input.kontoId) bedingungen.push(eq(mailMails.kontoId, input.kontoId));
-      else if (sichtbar) bedingungen.push(sql`${mailMails.kontoId} IN (${sql.join(sichtbar.map((i) => sql`${i}`), sql`, `)})`);
+      else {
+        const filter = kontoBedingung(mailMails.kontoId, sichtbar);
+        if (filter) bedingungen.push(filter);
+      }
       if (input.ordner) bedingungen.push(eq(mailMails.ordner, input.ordner));
       if (input.nurUngelesene) bedingungen.push(eq(mailMails.gelesen, false));
       // Einheitlicher Filter (hat Vorrang vor richtung)
@@ -118,15 +149,49 @@ export const mailPostfachRouter = createRouter({
       if (input.von) bedingungen.push(sql`${mailMails.datum} >= ${input.von}`);
       if (input.bis) bedingungen.push(sql`${mailMails.datum} <= ${input.bis} 23:59:59`);
       if (input.q?.trim()) {
-        const q = `%${input.q.trim()}%`;
-        bedingungen.push(
-          or(
-            like(mailMails.betreff, q),
-            like(mailMails.absenderName, q),
-            like(mailMails.absenderAdresse, q),
-            like(mailMails.textPlain, q),
-          ),
-        );
+        // v1.22.0: Such-Operatoren + Empfänger + Anhang-Namen + Relevanzsortierung
+        const { betreff, absenderName, absenderAdresse, empfaenger, textPlain, textHtml, anhaenge, gelesen, markiert, datum } = mailMails;
+        const rest: string[] = [];
+        const pushText = (feld: string, wert: string) => {
+          const muster = `%${wert}%`;
+          if (feld === "from") bedingungen.push(or(like(absenderName, muster), like(absenderAdresse, muster)));
+          else if (feld === "to") bedingungen.push(like(empfaenger, muster));
+          else if (feld === "betreff" || feld === "subject") bedingungen.push(like(betreff, muster));
+          else if (feld === "text") bedingungen.push(or(like(textPlain, muster), like(textHtml, muster)));
+        };
+        for (const token of input.q.trim().split(/\s+/)) {
+          const m = token.match(/^(from|to|betreff|subject|text|before|after):(.+)$/i);
+          if (m) {
+            const [, feld, wert] = m;
+            if (feld.toLowerCase() === "before" && /^\d{4}-\d{2}-\d{2}$/.test(wert)) {
+              bedingungen.push(sql`${datum} < ${wert}`);
+            } else if (feld.toLowerCase() === "after" && /^\d{4}-\d{2}-\d{2}$/.test(wert)) {
+              bedingungen.push(sql`${datum} >= ${wert}`);
+            } else {
+              pushText(feld.toLowerCase(), wert);
+            }
+          } else if (/^has:attachment$/i.test(token)) {
+            bedingungen.push(sql`${anhaenge} IS NOT NULL AND ${anhaenge} NOT IN ('[]','null')`);
+          } else if (/^is:unread$/i.test(token)) bedingungen.push(eq(gelesen, false));
+          else if (/^is:read$/i.test(token)) bedingungen.push(eq(gelesen, true));
+          else if (/^is:flagged$/i.test(token)) bedingungen.push(eq(markiert, true));
+          else rest.push(token);
+        }
+        for (const wort of rest) {
+          const muster = `%${wort}%`;
+          bedingungen.push(or(
+            like(betreff, muster),
+            like(absenderName, muster),
+            like(absenderAdresse, muster),
+            like(empfaenger, muster),
+            like(textPlain, muster),
+            like(textHtml, muster),
+            like(anhaenge, muster),
+          ));
+        }
+        // Relevanz: exakte Feld-Treffer zuerst, dann Datum
+        const q0 = `%${rest.join(" ") || input.q.trim()}%`;
+        relevanz = sql`(CASE WHEN ${betreff} LIKE ${q0} THEN 4 WHEN ${absenderAdresse} LIKE ${q0} OR ${empfaenger} LIKE ${q0} THEN 3 WHEN ${absenderName} LIKE ${q0} THEN 2 WHEN ${textPlain} LIKE ${q0} OR ${anhaenge} LIKE ${q0} THEN 1 ELSE 0 END)`;
       }
       const seite = input.seite;
       const PRO_SEITE = 40;
@@ -135,13 +200,15 @@ export const mailPostfachRouter = createRouter({
         .from(mailMails)
         .where(bedingungen.length ? and(...bedingungen) : undefined)
         .orderBy(
-          ...(input.sortBy === "absender"
-            ? [input.sortDir === "desc" ? desc(mailMails.absenderAdresse) : asc(mailMails.absenderAdresse)]
-            : input.sortBy === "groesse"
-              ? [input.sortDir === "desc" ? desc(sql`LENGTH(${mailMails.textPlain}) + LENGTH(${mailMails.textHtml})`) : asc(sql`LENGTH(${mailMails.textPlain}) + LENGTH(${mailMails.textHtml})`)]
-              : input.sortDir === "asc"
-                ? [asc(mailMails.datum), asc(mailMails.id)]
-                : [desc(mailMails.datum), desc(mailMails.id)]),
+          ...(relevanz
+            ? [desc(relevanz), desc(mailMails.datum), desc(mailMails.id)]
+            : input.sortBy === "absender"
+              ? [input.sortDir === "desc" ? desc(mailMails.absenderAdresse) : asc(mailMails.absenderAdresse)]
+              : input.sortBy === "groesse"
+                ? [input.sortDir === "desc" ? desc(sql`LENGTH(${mailMails.textPlain}) + LENGTH(${mailMails.textHtml})`) : asc(sql`LENGTH(${mailMails.textPlain}) + LENGTH(${mailMails.textHtml})`)]
+                : input.sortDir === "asc"
+                  ? [asc(mailMails.datum), asc(mailMails.id)]
+                  : [desc(mailMails.datum), desc(mailMails.id)]),
         )
         .limit(PRO_SEITE)
         .offset((seite - 1) * PRO_SEITE);
@@ -190,7 +257,10 @@ export const mailPostfachRouter = createRouter({
   /** Gelesen/Markiert setzen. */
   markieren: authedQuery
     .input(z.object({ id: z.number(), gelesen: z.boolean().optional(), markiert: z.boolean().optional() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      const m = await getDb().query.mailMails.findFirst({ where: eq(mailMails.id, input.id) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
       const patch: Record<string, unknown> = {};
       if (input.gelesen !== undefined) patch.gelesen = input.gelesen;
       if (input.markiert !== undefined) patch.markiert = input.markiert;
@@ -201,23 +271,172 @@ export const mailPostfachRouter = createRouter({
   /** Anhang herunterladen (aus dem Post Manager). */
   anhang: authedQuery
     .input(z.object({ mailId: z.number(), index: z.number().int().min(0) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
       const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
       if (!m) throw new Error("Mail nicht gefunden.");
-      const meta = metaLesen(m.anhaenge)[input.index];
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      const meta = metaLesen(m.anhaenge)[input.index] as { inhalt?: string; name?: string; mime?: string; postEingangId?: number | null } | undefined;
       if (!meta) throw new Error("Anhang nicht gefunden.");
-      if (!meta.postEingangId) {
-        throw new Error("Dieser Anhangtyp wird nur als Metadaten gefuehrt (kein Download — nur PDF/JPG/PNG landen im Post Manager).");
+      // 1) Inline-Inhalt (v1.21.10: kleine Anhänge liegen lokal vor)
+      if (meta.inhalt) {
+        return { dateiname: meta.name ?? "anhang", mime: meta.mime ?? "application/octet-stream", base64: meta.inhalt, postEingangId: null };
       }
-      const beleg = await db.query.postEingang.findFirst({ where: eq(postEingang.id, meta.postEingangId) });
-      if (!beleg?.dateiInhalt) throw new Error("Anhang-Datei nicht mehr vorhanden.");
+      // 2) Post-Manager-Beleg (PDF/JPG/PNG)
+      if (meta.postEingangId) {
+        const beleg = await db.query.postEingang.findFirst({ where: eq(postEingang.id, meta.postEingangId) });
+        if (beleg?.dateiInhalt) {
+          return { dateiname: beleg.originalname, mime: beleg.mime, base64: beleg.dateiInhalt, postEingangId: meta.postEingangId };
+        }
+      }
+      // 3) On-demand vom IMAP-Server nachladen (alte Mails) + persistieren
+      const { ladeAnhangInhalt } = await import("./imapDienst");
+      const r = await ladeAnhangInhalt(input.mailId, input.index);
+      if (r) return { ...r, postEingangId: null };
+      throw new Error("Anhang-Inhalt ist nicht verfügbar (weder lokal noch auf dem Server auffindbar).");
+    }),
+
+  /**
+   * Mail als .eml exportieren (v1.21.9): vollständige MIME-Datei inkl. Anhängen —
+   * zum Download und zum Drag-out in andere Programme (Explorer, Chats, Outlook).
+   */
+  eml: authedQuery
+    .input(z.object({ mailId: z.number() }))
+    .query(async ({ input, ctx }) => {
+      const db = getDb();
+      const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+
+      // Anhang-Inhalte auflösen: direkt im Meta (gesendete) oder über den Post Manager
+      const anhaengeRoh = metaLesen(m.anhaenge) as { name: string; mime: string; postEingangId: number | null; inhalt?: string }[];
+      const anhaenge = [] as { filename: string; content: Buffer; contentType: string }[];
+      for (const [index, a] of anhaengeRoh.entries()) {
+        let base64: string | null = a.inhalt ?? null;
+        if (!base64 && a.postEingangId) {
+          const beleg = await db.query.postEingang.findFirst({ where: eq(postEingang.id, a.postEingangId) });
+          base64 = beleg?.dateiInhalt ?? null;
+        }
+        if (!base64) {
+          const { ladeAnhangInhalt } = await import("./imapDienst");
+          const nachgeladen = await ladeAnhangInhalt(m.id, index);
+          base64 = nachgeladen?.base64 ?? null;
+        }
+        if (!base64) {
+          throw new Error(`Anhang „${a.name}" ist nicht verfügbar; der EML-Export wäre unvollständig.`);
+        }
+        anhaenge.push({ filename: a.name, content: Buffer.from(base64, "base64"), contentType: a.mime });
+      }
+
+      const MailComposer = (await import("nodemailer/lib/mail-composer/index.js")).default;
+      const mail = new MailComposer({
+        from: m.absenderAdresse ? `${(m.absenderName ?? "").replace(/"/g, "")} <${m.absenderAdresse}>` : undefined,
+        to: m.empfaenger ?? undefined,
+        subject: m.betreff ?? "(kein Betreff)",
+        date: m.datum ?? new Date(),
+        messageId: m.messageId ?? undefined,
+        text: m.textPlain ?? "",
+        html: m.textHtml ?? undefined,
+        attachments: anhaenge,
+      } as ConstructorParameters<typeof MailComposer>[0]);
+      const roh = await new Promise<Buffer>((resolve, reject) => {
+        mail.compile().build((err: Error | null, message: Buffer) => (err ? reject(err) : resolve(message)));
+      });
+
+      const name = (m.betreff || "mail").replace(/[\\/:*?"<>|]/g, "_").slice(0, 80);
+      return { dateiname: `${name}.eml`, mime: "message/rfc822", base64: roh.toString("base64") };
+    }),
+
+  /** Nur Signatur-Felder eines Kontos speichern (v1.22.1, Signatur-Fenster im Verfassen) —
+   *  ohne die Abwesenheits-Einstellungen anzufassen. */
+  signaturSpeichern: authedQuery
+    .input(z.object({
+      kontoId: z.number(),
+      signaturNeu: z.string().optional(),
+      signaturAntwort: z.string().optional(),
+      signaturAktiv: z.boolean().optional(),
+      signaturPosition: z.enum(["unten", "oben"]).optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      await pruefeSichtbarkeit(ctx.user, input.kontoId);
+      const { emailKonten } = await import("@db/schema");
+      const patch: Record<string, unknown> = {};
+      if (input.signaturNeu !== undefined) patch.signaturNeu = input.signaturNeu;
+      if (input.signaturAntwort !== undefined) patch.signaturAntwort = input.signaturAntwort;
+      if (input.signaturAktiv !== undefined) patch.signaturAktiv = input.signaturAktiv;
+      if (input.signaturPosition !== undefined) patch.signaturPosition = input.signaturPosition;
+      if (Object.keys(patch).length === 0) throw new Error("Keine Signatur-Felder übergeben.");
+      await getDb().update(emailKonten).set(patch).where(eq(emailKonten.id, input.kontoId));
+      return { ok: true };
+    }),
+
+  /**
+   * Mailtext übersetzen (v1.22.1): lokale LibreTranslate-Instanz, Cache in der DB.
+   * Quelle: textPlain (sonst HTML → Lesetext). neu=true erzwingt Neuübersetzung.
+   */
+  uebersetzen: authedQuery
+    .input(z.object({ mailId: z.number(), neu: z.boolean().optional() }))
+    .mutation(async ({ input, ctx }) => {
+      const db = getDb();
+      const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      if (m.uebersetzungDeutsch && !input.neu) {
+        return { uebersetzung: m.uebersetzungDeutsch, gecached: true };
+      }
+      const { htmlZuLesetext, uebersetzeText, erkenneSprache } = await import("./lib/uebersetzen");
+      const quelltext = (m.textPlain?.trim() ? m.textPlain : m.textHtml ? htmlZuLesetext(m.textHtml) : "").slice(0, 15000);
+      if (!quelltext.trim()) throw new Error("Kein Text zum Übersetzen vorhanden.");
+      const sprache = erkenneSprache(quelltext);
+      const r = await uebersetzeText(quelltext, "de", "auto");
+      if (!r.ok || !r.text) throw new Error(r.fehler ?? "Übersetzung fehlgeschlagen.");
+      await db
+        .update(mailMails)
+        .set({ uebersetzungDeutsch: r.text, uebersetzungAm: new Date() })
+        .where(eq(mailMails.id, input.mailId));
+      return { uebersetzung: r.text, gecached: false, quellSprache: sprache };
+    }),
+
+  /**
+   * Chunk-Übersetzung (#241): einzelner Absatz-Block (≤1200 Zeichen) übersetzen.
+   * Die UI ruft die Chunks sequentiell ab und zeigt Fortschritt (Teil x/y) —
+   * auch sehr lange Mails kommen auf langsamer Hardware ans Ziel.
+   */
+  uebersetzenChunk: authedQuery
+    .input(z.object({ mailId: z.number(), index: z.number().int().min(0) }))
+    .query(async ({ input, ctx }) => {
+      const db = getDb();
+      const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      const { htmlZuLesetext, chunkAbsaetze, uebersetzeText } = await import("./lib/uebersetzen");
+      const quelltext = (m.textPlain?.trim() ? m.textPlain : m.textHtml ? htmlZuLesetext(m.textHtml) : "").slice(0, 15000);
+      if (!quelltext.trim()) throw new Error("Kein Text zum Übersetzen vorhanden.");
+      const chunks = chunkAbsaetze(quelltext);
+      if (input.index >= chunks.length) throw new Error(`index ${input.index} >= ${chunks.length} Chunks.`);
+      const r = await uebersetzeText(chunks[input.index], "de", "auto");
+      if (!r.ok || !r.text) throw new Error(r.fehler ?? "Chunk-Übersetzung fehlgeschlagen.");
       return {
-        dateiname: beleg.originalname,
-        mime: beleg.mime,
-        base64: beleg.dateiInhalt,
-        postEingangId: meta.postEingangId,
+        index: input.index,
+        anzahl: chunks.length,
+        text: r.text,
+        gekuerzt: quelltext.length >= 15000,
       };
+    }),
+
+  /** Finale Übersetzung nach Chunk-Loop speichern (#241). */
+  uebersetzenFinal: authedQuery
+    .input(z.object({ mailId: z.number(), volltext: z.string().min(1) }))
+    .mutation(async ({ input, ctx }) => {
+      const db = getDb();
+      const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      await db
+        .update(mailMails)
+        .set({ uebersetzungDeutsch: input.volltext.slice(0, 2_000_000), uebersetzungAm: new Date() })
+        .where(eq(mailMails.id, input.mailId));
+      return { ok: true };
     }),
 
   /** Manueller Sync eines Kontos. */
@@ -257,8 +476,9 @@ export const mailPostfachRouter = createRouter({
   /** Empfänger-Vorschlaege (Kunden + bisherige Korrespondenten). */
   kontakte: authedQuery
     .input(z.object({ q: z.string().optional() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
+      const sichtbar = await sichtbareKontoIds(ctx.user);
       const q = input.q?.trim().toLowerCase() ?? "";
       const kartei = await db.query.kontakte.findMany();
       const ausKartei = kartei
@@ -270,7 +490,8 @@ export const mailPostfachRouter = createRouter({
         .map((k) => ({ name: k.name, email: k.email!, quelle: "kunde" as const }));
       const mails = await db
         .select({ name: mailMails.absenderName, email: mailMails.absenderAdresse })
-        .from(mailMails);
+        .from(mailMails)
+        .where(kontoBedingung(mailMails.kontoId, sichtbar) ?? undefined);
       const ausMails = mails
         .filter((m) => m.email && (!q || (m.name ?? "").toLowerCase().includes(q) || m.email.toLowerCase().includes(q)))
         .map((m) => ({ name: m.name ?? m.email!, email: m.email!, quelle: "mail" as const }));
@@ -286,7 +507,12 @@ export const mailPostfachRouter = createRouter({
   /** Mail/Anhang als Eingangsbeleg anlegen (Buchhaltungs-Kurzweg). */
   alsBeleg: authedQuery
     .input(z.object({ mailId: z.number(), anhangIndex: z.number().int().min(0).optional() }))
-    .mutation(({ input }) => import("./lib/mailBeleg").then((m) => m.alsBelegIntern(input.mailId, input.anhangIndex))),
+    .mutation(async ({ input, ctx }) => {
+      const mail = await getDb().query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!mail) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, mail.kontoId);
+      return import("./lib/mailBeleg").then((m) => m.alsBelegIntern(input.mailId, input.anhangIndex));
+    }),
 
   /** Auto-Routing-Regeln: CRUD. */
   regeln: authedQuery.query(async () => {
@@ -328,11 +554,44 @@ export const mailPostfachRouter = createRouter({
     }),
 
   /** Entwürfe beim Verfassen. */
-  entwuerfe: authedQuery.query(async () => {
+  entwuerfe: authedQuery.query(async ({ ctx }) => {
     const { mailEntwuerfe } = await import("@db/schema");
-    const { desc } = await import("drizzle-orm");
-    return getDb().select().from(mailEntwuerfe).orderBy(desc(mailEntwuerfe.updatedAt)).limit(20);
+    const { desc, isNull, ne, and } = await import("drizzle-orm");
+    const sichtbar = await sichtbareKontoIds(ctx.user);
+    // v1.21.7: Papierkorb-Einträge und versendete Entwürfe haben eigene Listen
+    return getDb()
+      .select()
+      .from(mailEntwuerfe)
+      .where(and(
+        isNull(mailEntwuerfe.geloeschtAm),
+        ne(mailEntwuerfe.status, "gesendet"),
+        kontoBedingung(mailEntwuerfe.kontoId, sichtbar) ?? undefined,
+      ))
+      .orderBy(desc(mailEntwuerfe.updatedAt))
+      .limit(40);
   }),
+
+  /** Versendete Entwürfe (v1.21.7): bleiben als Versand-Beleg erhalten — nichts geht mehr verloren. */
+  entwuerfeGesendet: authedQuery.query(async ({ ctx }) => {
+    const { mailEntwuerfe } = await import("@db/schema");
+    const { desc, isNull, eq, and } = await import("drizzle-orm");
+    const sichtbar = await sichtbareKontoIds(ctx.user);
+    return getDb()
+      .select()
+      .from(mailEntwuerfe)
+      .where(and(
+        isNull(mailEntwuerfe.geloeschtAm),
+        eq(mailEntwuerfe.status, "gesendet"),
+        kontoBedingung(mailEntwuerfe.kontoId, sichtbar) ?? undefined,
+      ))
+      .orderBy(desc(mailEntwuerfe.updatedAt))
+      .limit(20);
+  }),
+
+  /** Einzelner Entwurf (v1.21.5: gelöstes Browser-Fenster lädt daraus). */
+  entwurfEinzel: authedQuery
+    .input(z.object({ id: z.number() }))
+    .query(async ({ input, ctx }) => ladeEntwurfSichtbar(input.id, ctx.user)),
 
   entwurfSpeichern: authedQuery
     .input(
@@ -347,9 +606,15 @@ export const mailPostfachRouter = createRouter({
         anhaenge: z.array(z.object({ dateiname: z.string(), base64: z.string(), mime: z.string() })).optional(),
       }),
     )
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const { mailEntwuerfe } = await import("@db/schema");
       const db = getDb();
+      if (input.id) {
+        const bisher = await ladeEntwurfSichtbar(input.id, ctx.user);
+        if (bisher.geloeschtAm) throw new Error("Ein gelöschter Entwurf kann nicht bearbeitet werden.");
+      }
+      if (input.kontoId !== undefined) await pruefeEntwurfSichtbarkeit(ctx.user, input.kontoId);
+      else if (!input.id) await pruefeEntwurfSichtbarkeit(ctx.user, null);
       const werte = {
         empfaenger: input.empfaenger ?? null,
         cc: input.cc ?? null,
@@ -369,10 +634,12 @@ export const mailPostfachRouter = createRouter({
 
   entwurfLoeschen: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const { mailEntwuerfe } = await import("@db/schema");
-      await getDb().delete(mailEntwuerfe).where(eq(mailEntwuerfe.id, input.id));
-      return { ok: true };
+      await ladeEntwurfSichtbar(input.id, ctx.user);
+      // v1.21.7: weiches Löschen — Entwürfe landen im Papierkorb statt im Nirgendwo
+      await getDb().update(mailEntwuerfe).set({ geloeschtAm: new Date() }).where(eq(mailEntwuerfe.id, input.id));
+      return { ok: true, papierkorb: true };
     }),
 
   /**
@@ -382,11 +649,11 @@ export const mailPostfachRouter = createRouter({
    */
   entwurfSenden: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const { mailEntwuerfe, companySettings } = await import("@db/schema");
       const db = getDb();
-      const e = await db.query.mailEntwuerfe.findFirst({ where: eq(mailEntwuerfe.id, input.id) });
-      if (!e) throw new Error("Entwurf nicht gefunden.");
+      const e = await ladeEntwurfSichtbar(input.id, ctx.user);
+      if (e.geloeschtAm) throw new Error("Ein gelöschter Entwurf kann nicht versendet werden.");
       // Undo-Send: konfigurierte Verzögerung → die Queue versendet erst danach
       const einst = await db.query.companySettings.findFirst({ where: eq(companySettings.id, 1) });
       const undoSek = einst?.undoSendeSekunden ?? 0;
@@ -403,11 +670,11 @@ export const mailPostfachRouter = createRouter({
   /** Senden-Später: Entwurf in den Ausgang mit Wunsch-Zeitpunkt (Queue holt ihn ab). */
   entwurfPlanen: authedQuery
     .input(z.object({ id: z.number(), sendenAm: z.string().datetime({ local: true }) }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const { mailEntwuerfe } = await import("@db/schema");
       const db = getDb();
-      const e = await db.query.mailEntwuerfe.findFirst({ where: eq(mailEntwuerfe.id, input.id) });
-      if (!e) throw new Error("Entwurf nicht gefunden.");
+      const e = await ladeEntwurfSichtbar(input.id, ctx.user);
+      if (e.geloeschtAm) throw new Error("Ein gelöschter Entwurf kann nicht geplant werden.");
       const wann = new Date(input.sendenAm);
       if (Number.isNaN(wann.getTime())) throw new Error("Ungültige Zeit.");
       await db
@@ -420,8 +687,10 @@ export const mailPostfachRouter = createRouter({
   /** Ausgang → zurück in die Entwürfe (Fehler korrigieren ODER Undo-Send/Planung stornieren). */
   ausgangZurueck: authedQuery
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const { mailEntwuerfe } = await import("@db/schema");
+      const e = await ladeEntwurfSichtbar(input.id, ctx.user);
+      if (e.geloeschtAm) throw new Error("Ein gelöschter Entwurf kann nicht zurückgeholt werden.");
       await getDb()
         .update(mailEntwuerfe)
         .set({ status: "entwurf", versandFehler: null, geplantesSendenAm: null })
@@ -460,6 +729,123 @@ export const mailPostfachRouter = createRouter({
       return r;
     }),
 
+  /** Gelesen-Status einer Mail setzen (Kontextmenü #128). */
+  gelesenSetzen: authedQuery
+    .input(z.object({ mailId: z.number(), gelesen: z.boolean() }))
+    .mutation(async ({ input, ctx }) => {
+      const { mailMails } = await import("@db/schema");
+      const m = await getDb().query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      await getDb().update(mailMails).set({ gelesen: input.gelesen }).where(eq(mailMails.id, input.mailId));
+      return { ok: true, gelesen: input.gelesen };
+    }),
+
+  /** Mail in anderen IMAP-Ordner verschieben (Kontextmenü #128). */
+  mailVerschieben: authedQuery
+    .input(z.object({ mailId: z.number(), ordner: z.string().min(1) }))
+    .mutation(async ({ input, ctx }) => {
+      const { mailMails } = await import("@db/schema");
+      const db = getDb();
+      const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      const { verschiebeMail } = await import("./imapDienst");
+      const r = await verschiebeMail(m.kontoId, m.ordner, m.uid, input.ordner, m.messageId);
+      if (!r.ok) throw new Error(r.fehler);
+      // Ziel-UID kommt vom Server; ohne bestätigte UID wird lokal neu synchronisiert.
+      const { verschiebeMailLokal } = await import("./lib/mailVerschieben");
+      const lokal = await verschiebeMailLokal(m, input.ordner, { uid: r.uid ?? null });
+      if (!lokal.ok) throw new Error(lokal.fehler);
+      return {
+        ok: true,
+        ordner: input.ordner,
+        zusammengefuehrt: lokal.zusammengefuehrt ?? false,
+        synchronisationNoetig: lokal.synchronisationNoetig ?? false,
+      };
+    }),
+
+  /** Mail löschen — greift der Notfall-Loeschordner (Einstellungen), sonst hart. */
+  mailLoeschen: authedQuery
+    .input(z.object({ mailId: z.number() }))
+    .mutation(async ({ input, ctx }) => {
+      const { mailMails } = await import("@db/schema");
+      const m = await getDb().query.mailMails.findFirst({ where: eq(mailMails.id, input.mailId) });
+      if (!m) throw new Error("Mail nicht gefunden.");
+      await pruefeSichtbarkeit(ctx.user, m.kontoId);
+      // v1.21.7: WEICHES Löschen in den Papierkorb (Retention papierkorb_tage).
+      // Erst „Endgültig löschen" im Papierkorb ruft loescheMailNotfall (IMAP + DB).
+      await getDb()
+        .update(mailMails)
+        .set({ geloeschtAm: new Date() })
+        .where(eq(mailMails.id, input.mailId));
+      return { ok: true, papierkorb: true };
+    }),
+
+  /** Papierkorb: weich gelöschte Mails + Entwürfe (v1.21.7). */
+  papierkorb: authedQuery.query(async ({ ctx }) => {
+    const { mailEntwuerfe } = await import("@db/schema");
+    const sichtbar = await sichtbareKontoIds(ctx.user);
+    const bedingungen = [sql`${mailMails.geloeschtAm} IS NOT NULL`];
+    const filter = kontoBedingung(mailMails.kontoId, sichtbar);
+    if (filter) bedingungen.push(filter);
+    const mails = await getDb()
+      .select({ id: mailMails.id, betreff: mailMails.betreff, absenderName: mailMails.absenderName, datum: mailMails.datum, geloeschtAm: mailMails.geloeschtAm })
+      .from(mailMails)
+      .where(and(...bedingungen))
+      .orderBy(desc(mailMails.geloeschtAm))
+      .limit(200);
+    const entwuerfe = await getDb()
+      .select({ id: mailEntwuerfe.id, betreff: mailEntwuerfe.betreff, empfaenger: mailEntwuerfe.empfaenger, updatedAt: mailEntwuerfe.updatedAt, geloeschtAm: mailEntwuerfe.geloeschtAm })
+      .from(mailEntwuerfe)
+      .where(and(
+        sql`${mailEntwuerfe.geloeschtAm} IS NOT NULL`,
+        kontoBedingung(mailEntwuerfe.kontoId, sichtbar) ?? undefined,
+      ))
+      .orderBy(desc(mailEntwuerfe.geloeschtAm))
+      .limit(100);
+    return {
+      mails: mails.map((m) => ({ ...m, typ: "mail" as const })),
+      entwuerfe: entwuerfe.map((e) => ({ ...e, typ: "entwurf" as const })),
+    };
+  }),
+
+  /** Wiederherstellen aus dem Papierkorb (Mail oder Entwurf). */
+  wiederherstellen: authedQuery
+    .input(z.object({ typ: z.enum(["mail", "entwurf"]), id: z.number() }))
+    .mutation(async ({ input, ctx }) => {
+      if (input.typ === "mail") {
+        const m = await getDb().query.mailMails.findFirst({ where: eq(mailMails.id, input.id) });
+        if (!m) throw new Error("Mail nicht gefunden.");
+        await pruefeSichtbarkeit(ctx.user, m.kontoId);
+        await getDb().update(mailMails).set({ geloeschtAm: null }).where(eq(mailMails.id, input.id));
+      } else {
+        const { mailEntwuerfe } = await import("@db/schema");
+        await ladeEntwurfSichtbar(input.id, ctx.user);
+        await getDb().update(mailEntwuerfe).set({ geloeschtAm: null }).where(eq(mailEntwuerfe.id, input.id));
+      }
+      return { ok: true };
+    }),
+
+  /** Endgültig löschen (Mail: IMAP + lokal via Notfall-Pfad; Entwurf: DB-Delete). */
+  endgueltigLoeschen: authedQuery
+    .input(z.object({ typ: z.enum(["mail", "entwurf"]), id: z.number() }))
+    .mutation(async ({ input, ctx }) => {
+      if (input.typ === "mail") {
+        const m = await getDb().query.mailMails.findFirst({ where: eq(mailMails.id, input.id) });
+        if (!m) throw new Error("Mail nicht gefunden.");
+        await pruefeSichtbarkeit(ctx.user, m.kontoId);
+        const { loescheMailNotfall } = await import("./imapDienst");
+        const r = await loescheMailNotfall(input.id);
+        if (!r.ok) throw new Error(r.fehler);
+        return { ok: true };
+      }
+      const { mailEntwuerfe } = await import("@db/schema");
+      await ladeEntwurfSichtbar(input.id, ctx.user);
+      await getDb().delete(mailEntwuerfe).where(eq(mailEntwuerfe.id, input.id));
+      return { ok: true };
+    }),
+
   // ── Textbausteine (Kürzel + TAB im Editor) ─────────────────────────────────
   bausteine: authedQuery.query(async () => {
     const { mailBausteine } = await import("@db/schema");
@@ -495,6 +881,8 @@ export const mailPostfachRouter = createRouter({
       kontoId: z.number(),
       signaturNeu: z.string().optional(),
       signaturAntwort: z.string().optional(),
+      signaturAktiv: z.boolean().optional(),
+      signaturPosition: z.enum(["unten", "oben"]).optional(),
       abwesenheitAktiv: z.boolean(),
       abwesenheitVon: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       abwesenheitBis: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
@@ -509,6 +897,8 @@ export const mailPostfachRouter = createRouter({
         .set({
           signaturNeu: input.signaturNeu ?? null,
           signaturAntwort: input.signaturAntwort ?? null,
+          signaturAktiv: input.signaturAktiv ?? true,
+          signaturPosition: input.signaturPosition ?? "unten",
           abwesenheitAktiv: input.abwesenheitAktiv,
           abwesenheitVon: input.abwesenheitVon ?? null,
           abwesenheitBis: input.abwesenheitBis ?? null,

@@ -39,6 +39,13 @@ interface KontoForm {
   smtpAbsender: string;
 }
 
+// Bekannte Provider-Voreinstellungen (PaWaWi) — füllt Host/Port für IMAP+SMTP
+const PRESETS: Record<string, { imapHost: string; imapPort: number; smtpHost: string; smtpPort: number }> = {
+  gmail: { imapHost: "imap.gmail.com", imapPort: 993, smtpHost: "smtp.gmail.com", smtpPort: 587 },
+  gmx: { imapHost: "imap.gmx.net", imapPort: 993, smtpHost: "mail.gmx.net", smtpPort: 587 },
+  webde: { imapHost: "imap.web.de", imapPort: 993, smtpHost: "smtp.web.de", smtpPort: 587 },
+};
+
 const LEER: KontoForm = {
   name: "",
   host: "",
@@ -57,28 +64,7 @@ const LEER: KontoForm = {
   smtpAbsender: "",
 };
 
-// Provider-Presets (PaWaWi 1.15.0, Bus #60): Host/Port vorbefüllen, Hinweis geben.
-const PRESETS: Record<string, { label: string; werte: Partial<KontoForm>; hinweis: string }> = {
-  gmail: {
-    label: "Gmail",
-    werte: { host: "imap.gmail.com", port: 993, tls: true, smtpHost: "smtp.gmail.com", smtpPort: 465 },
-    hinweis:
-      "Gmail braucht ein App-Passwort (NICHT das normale Passwort): Google-Konto → Sicherheit → Bestätigung in zwei Schritten → App-Passwörter. Das App-Passwort unten bei Passwort UND bei SMTP-Passwort eintragen; Benutzername = vollständige Gmail-Adresse.",
-  },
-  gmx: {
-    label: "GMX",
-    werte: { host: "imap.gmx.net", port: 993, tls: true, smtpHost: "mail.gmx.net", smtpPort: 587 },
-    hinweis: "GMX: normales Passwort; Benutzername = vollständige GMX-Adresse.",
-  },
-  webde: {
-    label: "WEB.DE",
-    werte: { host: "imap.web.de", port: 993, tls: true, smtpHost: "smtp.web.de", smtpPort: 587 },
-    hinweis: "WEB.DE: normales Passwort; Benutzername = vollständige WEB.DE-Adresse.",
-  },
-};
-
 export function EmailEingang() {
-  const [presetHinweis, setPresetHinweis] = useState<string | null>(null);
   const [optionenOffen, setOptionenOffen] = useState<number | null>(null);
   const utils = trpc.useUtils();
   const konten = trpc.emailKonten.liste.useQuery();
@@ -225,30 +211,23 @@ export function EmailEingang() {
           <DialogHeader>
             <DialogTitle>{form.id ? "Postfach bearbeiten" : "Postfach hinzufügen"}</DialogTitle>
           </DialogHeader>
-          {!form.id && (
-            <div className="mb-3">
-              <Label className="text-xs">Provider-Vorlage (füllt Host/Port)</Label>
-              <div className="mt-1 flex flex-wrap gap-1.5">
-                {Object.entries(PRESETS).map(([key, p]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => {
-                      setForm({ ...form, ...p.werte, benutzer: form.benutzer, smtpBenutzer: form.smtpBenutzer || form.benutzer });
-                      setPresetHinweis(p.hinweis);
-                    }}
-                    className="rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs text-teal-800 hover:bg-teal-100"
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-              {presetHinweis && (
-                <p className="mt-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">{presetHinweis}</p>
-              )}
-            </div>
-          )}
           <div className="grid grid-cols-2 gap-3">
+            <div className="col-span-2">
+              <Label>Provider-Voreinstellung</Label>
+              <Select
+                onValueChange={(v) => {
+                  const p = PRESETS[v];
+                  if (p) setForm((f) => ({ ...f, host: p.imapHost, port: p.imapPort, tls: true, smtpHost: p.smtpHost, smtpPort: p.smtpPort }));
+                }}
+              >
+                <SelectTrigger><SelectValue placeholder="Manuell (keine Voreinstellung)" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="gmail">Gmail</SelectItem>
+                  <SelectItem value="gmx">GMX</SelectItem>
+                  <SelectItem value="webde">WEB.DE</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
             <div>
               <Label>Name</Label>
               <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Rechnungen" />
@@ -354,6 +333,8 @@ function KontoOptionen({ konto, onZu }: { konto: KontoOptionenDaten; onZu: () =>
   const utils = trpc.useUtils();
   const [sigNeu, setSigNeu] = useState(konto.signaturNeu ?? "");
   const [sigAntwort, setSigAntwort] = useState(konto.signaturAntwort ?? "");
+  const [sigAktiv, setSigAktiv] = useState(konto.signaturAktiv ?? true);
+  const [sigPosition, setSigPosition] = useState<"unten" | "oben">(konto.signaturPosition === "oben" ? "oben" : "unten");
   const [abwAktiv, setAbwAktiv] = useState(konto.abwesenheitAktiv ?? false);
   const [abwVon, setAbwVon] = useState(konto.abwesenheitVon ?? "");
   const [abwBis, setAbwBis] = useState(konto.abwesenheitBis ?? "");
@@ -379,6 +360,40 @@ function KontoOptionen({ konto, onZu }: { konto: KontoOptionenDaten; onZu: () =>
           <Label>Signatur — Antworten/Weiterleitungen</Label>
           <Textarea rows={3} value={sigAntwort} onChange={(e) => setSigAntwort(e.target.value)} placeholder="(leer = wie neue Mails / global)" />
         </div>
+      </div>
+      {/* v1.22.0: Signatur-Steuerung pro Konto (an/aus, Platz, Live-Vorschau) */}
+      <div className="rounded-md border border-neutral-200 bg-white p-3">
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="flex items-center gap-2 text-sm font-medium">
+            <input type="checkbox" checked={sigAktiv} onChange={(e) => setSigAktiv(e.target.checked)} />
+            Signatur automatisch einfügen
+          </label>
+          <label className="flex items-center gap-2 text-sm text-neutral-600">
+            Platzierung:
+            <select
+              className="rounded-md border border-neutral-200 px-2 py-1 text-sm"
+              value={sigPosition}
+              onChange={(e) => setSigPosition(e.target.value as "unten" | "oben")}
+              disabled={!sigAktiv}
+            >
+              <option value="unten">unten (nach dem Text)</option>
+              <option value="oben">oben (über dem Text/Zitat)</option>
+            </select>
+          </label>
+        </div>
+        {sigAktiv && (
+          <div className="mt-2 rounded-md border border-dashed border-neutral-200 bg-neutral-50 p-3">
+            <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-neutral-400">Vorschau</p>
+            <div className="whitespace-pre-wrap text-sm text-neutral-700">
+              {sigPosition === "oben" && <span className="block text-neutral-400">[Signatur]</span>}
+              <span className="block">Sehr geehrte/r …,</span>
+              <span className="block">anbei …</span>
+              {sigPosition === "unten" && <span className="block text-neutral-400">[Signatur]</span>}
+              <span className="mt-1 block text-neutral-500">{sigAntwort || sigNeu || "(globale Signatur aus Einstellungen)"}</span>
+            </div>
+          </div>
+        )}
+        {!sigAktiv && <p className="mt-2 text-xs text-amber-700">Ausgeschaltet: Dieses Konto fügt keine Signatur mehr ein (auch nicht die globale).</p>}
       </div>
       <div className="rounded-md border border-neutral-200 bg-white p-3">
         <label className="flex items-center gap-2 text-sm font-medium">
@@ -409,6 +424,8 @@ function KontoOptionen({ konto, onZu }: { konto: KontoOptionenDaten; onZu: () =>
               kontoId: konto.id,
               signaturNeu: sigNeu,
               signaturAntwort: sigAntwort,
+              signaturAktiv: sigAktiv,
+              signaturPosition: sigPosition,
               abwesenheitAktiv: abwAktiv,
               abwesenheitVon: abwVon || null,
               abwesenheitBis: abwBis || null,
@@ -428,6 +445,7 @@ function KontoOptionen({ konto, onZu }: { konto: KontoOptionenDaten; onZu: () =>
 type KontoOptionenDaten = {
   id: number; name: string;
   signaturNeu?: string | null; signaturAntwort?: string | null;
+  signaturAktiv?: boolean; signaturPosition?: string | null;
   abwesenheitAktiv?: boolean; abwesenheitVon?: string | null; abwesenheitBis?: string | null;
   abwesenheitText?: string | null; abwesenheitNurKontakte?: boolean;
 };

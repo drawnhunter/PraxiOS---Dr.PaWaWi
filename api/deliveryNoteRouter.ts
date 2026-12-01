@@ -1,3 +1,4 @@
+import { datumBerlin, heuteBerlin } from "./lib/datum";
 import { z } from "zod";
 import {
   createRouter,
@@ -97,7 +98,7 @@ export const deliveryNoteRouter = createRouter({
         .insert(deliveryNotes)
         .values({
           customerId: kunde.id,
-          datum: new Date().toISOString().slice(0, 10),
+          datum: heuteBerlin(),
           kundeName: kunde.name,
           kundeZusatz: kunde.zusatz,
           kundeStrasse: kunde.strasse,
@@ -128,7 +129,7 @@ export const deliveryNoteRouter = createRouter({
         .values({
           customerId: rechnung.customerId,
           invoiceId: rechnung.id,
-          datum: new Date().toISOString().slice(0, 10),
+          datum: heuteBerlin(),
           kundeName: rechnung.kundeName,
           kundeZusatz: rechnung.kundeZusatz,
           kundeStrasse: rechnung.kundeStrasse,
@@ -373,7 +374,7 @@ export const deliveryNoteRouter = createRouter({
       const heute = new Date();
       const faellig = new Date(heute);
       faellig.setDate(faellig.getDate() + zielTage);
-      const fmt = (d: Date) => d.toISOString().slice(0, 10);
+      const fmt = (d: Date) => datumBerlin(d);
       const standardBank = await db.query.bankAccounts.findFirst({
         where: eq(bankAccounts.istStandard, true),
       });

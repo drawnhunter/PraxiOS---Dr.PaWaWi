@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./lib/datum";
 // ── PraxiOS: Patienten-Portal (öffentlicher Teil) ────────────────────────────
 // Geschützter Zugang pro Patient: Link (30 Tage) + Geburtsdatum als 2. Faktor
 // → Session (24 h). Nur eigene Daten, Zugriffe auditiert (DSGVO Art. 9).
@@ -91,7 +92,7 @@ async function ladeLink(token: string) {
       message: `Zu viele Fehlversuche — Zugang für ${min} Minuten gesperrt.`,
     });
   }
-  if (link.gueltigBis < new Date().toISOString().slice(0, 10)) {
+  if (link.gueltigBis < heuteBerlin()) {
     throw new TRPCError({ code: "NOT_FOUND", message: "Link abgelaufen — bitte bei der Praxis einen neuen anfordern." });
   }
   const { aktiv } = await ladeBereiche();
@@ -245,7 +246,7 @@ export const portalRouter = createRouter({
       const { bereiche } = await ladeBereiche();
       bereichPruefen(bereiche, "termine");
       await audit(sess.patientId, "termine");
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const plaene = await getDb().query.therapyPlans.findMany({
         where: and(eq(therapyPlans.patientId, sess.patientId), gt(therapyPlans.bisDatum, heute)),
         orderBy: [desc(therapyPlans.vonDatum)],
@@ -506,7 +507,7 @@ export const portalRouter = createRouter({
       const sess = await ladeSession(input.session);
       const { bereiche } = await ladeBereiche();
       bereichPruefen(bereiche, "terminanfragen");
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       if (input.wunschDatum < heute) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Das Wunschdatum liegt in der Vergangenheit." });
       }
@@ -529,7 +530,7 @@ export const portalRouter = createRouter({
       const { bereiche } = await ladeBereiche();
       bereichPruefen(bereiche, "onlineTermine");
       await audit(sess.patientId, "online-termine");
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const rows = await getDb().query.onlineTermine.findMany({
         where: and(eq(onlineTermine.patientId, sess.patientId), eq(onlineTermine.status, "geplant")),
         orderBy: [asc(onlineTermine.datum), asc(onlineTermine.zeitVon)],

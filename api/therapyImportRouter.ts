@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 // ── Dr.ReWaWi: Therapieplan-Import ─────────────────────────────────────────────
 // Kern-Workflow: IMTZ-Wochendokumentation (XLSX/CSV) importieren ->
 // 1 Rechnung (Entwurf) pro Patient über alle gewählten Wochen.
@@ -444,7 +445,7 @@ export const therapyImportRouter = createRouter({
     });
 
     const heute = new Date();
-    const fmt = (d: Date) => d.toISOString().slice(0, 10);
+    const fmt = (d: Date) => datumBerlin(d);
     const zielTage = settings?.standardZahlungsziel ?? 14;
     const faellig = new Date(heute);
     faellig.setDate(faellig.getDate() + zielTage);

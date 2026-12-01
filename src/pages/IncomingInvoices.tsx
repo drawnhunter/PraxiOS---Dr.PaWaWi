@@ -109,7 +109,7 @@ export default function IncomingInvoices() {
       r.readAsDataURL(datei);
     } else {
       r.onload = () => {
-        const text = r.result as string;
+        const text = String(r.result ?? "");
         setXml(text);
         setDateiname(datei.name);
         analysieren.mutate({ xml: text });
@@ -120,7 +120,7 @@ export default function IncomingInvoices() {
 
   const xmlLaden = async (id: number) => {
     const r = await utils.client.einrechnung.xml.query({ id });
-    textHerunterladen(r.dateiname, r.xml, "application/xml");
+    textHerunterladen(r.dateiname, r.xml ?? "", "application/xml");
   };
 
   const d = analyse?.daten;

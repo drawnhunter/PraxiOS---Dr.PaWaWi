@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./lib/datum";
 // ── PraxiOS: Arzt-zu-Arzt-Austausch (age-verschlüsselte Akten-Pakete) ──────
 import { z } from "zod";
 import crypto from "node:crypto";
@@ -324,7 +325,7 @@ export const austauschRouter = createRouter({
         (fehlende.length > 0 ? ` (${fehlende.length} Datei(en) fehlten auf der Platte)` : "");
       const dateiname =
         `akte_${p.name.split(",")[0].trim().replace(/[^\w]+/g, "_")}_an_${k.name.replace(/[^\w]+/g, "_").slice(0, 30)}_` +
-        `${new Date().toISOString().slice(0, 10)}.age`;
+        `${heuteBerlin()}.age`;
 
       await db.insert(aktenExporte).values({
         patientId: p.id,
@@ -571,7 +572,7 @@ export const austauschRouter = createRouter({
         typ: "status",
         titel: `Akten-Paket importiert (${paket.quellPraxis ?? "extern"})`,
         beschreibung: `${plaeneNeu} Pläne, ${eintraegeNeu} Einträge, ${docsNeu} Dokumente, ${neueKontakte.length} Kontakte`,
-        datum: new Date().toISOString().slice(0, 10),
+        datum: heuteBerlin(),
         createdBy: ctx.user.id,
       });
 

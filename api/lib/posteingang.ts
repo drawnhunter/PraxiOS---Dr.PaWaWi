@@ -11,6 +11,8 @@ export interface NeuerBeleg {
   typ: "rechnung" | "lieferschein" | "gutschrift" | "sonstiges";
   quelle: string;
   absenderFreitext?: string | null;
+  /** Gesendete Anhänge sind Archiv, kein neuer Eingangsbeleg. */
+  status?: "neu" | "gebucht" | "abgelegt";
 }
 
 export async function erzeugePostEingang(b: NeuerBeleg): Promise<number> {
@@ -18,6 +20,7 @@ export async function erzeugePostEingang(b: NeuerBeleg): Promise<number> {
     .insert(postEingang)
     .values({
       typ: b.typ,
+      status: b.status ?? "neu",
       originalname: b.originalname.slice(0, 255),
       mime: b.mime,
       groesse: b.puffer.length,

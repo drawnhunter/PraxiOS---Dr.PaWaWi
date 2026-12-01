@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./lib/datum";
 // ── PraxiOS: Online-Termine (Video) — Verwaltung Praxis-Seite (1.19.0) ─────
 // Eigene Seite: erstellen, bearbeiten, absagen, Gäste verwalten, beitreten.
 // Der Raum ist Jitsi-kompatibel (Basis-URL in den Einstellungen, Standard
@@ -28,7 +29,7 @@ export const onlineTerminRouter = createRouter({
   liste: rechtQuery("kalender")
     .input(z.object({ nurKommende: z.boolean().default(false) }).optional())
     .query(async ({ input }) => {
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       return getDb().query.onlineTermine.findMany({
         where: input?.nurKommende
           ? and(eq(onlineTermine.status, "geplant"), gte(onlineTermine.datum, heute))

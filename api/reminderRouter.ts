@@ -1,3 +1,4 @@
+import { datumBerlin, heuteBerlin } from "./lib/datum";
 // ── Mahnwesen: Zahlungserinnerungen und Mahnungen zu Rechnungen ─────────────
 import { z } from "zod";
 import {
@@ -9,17 +10,18 @@ import { reminders, invoices } from "@db/schema";
 import { eq, asc, desc } from "drizzle-orm";
 import { renderMahnungPdf, MAHN_STUFEN } from "./pdf";
 import { ladeFirmaLive } from "./pdfBelege";
+import { ladeGutschriftSummen, offenerRechnungsbetrag } from "./queries/invoicing";
 
 const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Format: JJJJ-MM-TT");
 
 function heute(): string {
-  return new Date().toISOString().slice(0, 10);
+  return heuteBerlin();
 }
 
 function plusTage(iso: string, tage: number): string {
   const d = new Date(iso + "T00:00:00Z");
   d.setUTCDate(d.getUTCDate() + tage);
-  return d.toISOString().slice(0, 10);
+  return datumBerlin(d);
 }
 
 export const reminderRouter = createRouter({
@@ -42,7 +44,8 @@ export const reminderRouter = createRouter({
         with: { reminders: true },
       });
       if (!r) throw new Error("Rechnung nicht gefunden.");
-      const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+      const gutschriften = await ladeGutschriftSummen();
+      const offen = offenerRechnungsbetrag(r, gutschriften);
       const hoechste = r.reminders.reduce((m, x) => Math.max(m, x.stufe), 0);
       const ueberfaellig = r.faelligkeitsdatum < heute() && offen > 0 && r.status === "finalisiert";
       return {
@@ -74,7 +77,8 @@ export const reminderRouter = createRouter({
       if (r.status !== "finalisiert") {
         throw new Error("Mahnungen gibt es nur zu finalisierten Rechnungen.");
       }
-      const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+      const gutschriften = await ladeGutschriftSummen();
+      const offen = offenerRechnungsbetrag(r, gutschriften);
       if (offen <= 0) throw new Error("Die Rechnung ist bereits vollständig bezahlt.");
 
       const [{ id }] = await db
@@ -105,8 +109,9 @@ export const reminderRouter = createRouter({
       orderBy: [desc(invoices.faelligkeitsdatum)],
     });
     const h = heute();
+    const gutschriften = await ladeGutschriftSummen();
     return rows.filter(
-      (r) => r.faelligkeitsdatum < h && Number(r.brutto) - Number(r.bezahltBetrag) > 0.004,
+      (r) => r.faelligkeitsdatum < h && offenerRechnungsbetrag(r, gutschriften) > 0.004,
     );
   }),
 

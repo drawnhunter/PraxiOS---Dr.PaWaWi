@@ -1,7 +1,9 @@
+import { datumBerlin, heuteBerlin } from "./lib/datum";
 import { z } from "zod";
 import {
   createRouter,
-  rechtQuery,
+  istSteuerberater,
+  rechtQueryEines,
 } from "./middleware";
 import { getDb } from "./queries/connection";
 import {
@@ -18,6 +20,7 @@ import {
   therapyPlans,
 } from "@db/schema";
 import { schreibeTimeline } from "./lib/timeline";
+import { maskiereKundenSnapshot, pseudonymFuerKundeId } from "./lib/pseudonym";
 import { eq, desc, and, ne, inArray } from "drizzle-orm";
 import {
   computeTotals,
@@ -78,7 +81,7 @@ async function ladeRechnungMitDetails(id: number) {
 }
 
 export const invoiceRouter = createRouter({
-  list: rechtQuery("abrechnung")
+  list: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(
       z
         .object({
@@ -87,7 +90,7 @@ export const invoiceRouter = createRouter({
         })
         .optional(),
     )
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
       const bed = [
         ...(input?.status ? [eq(invoices.status, input.status)] : []),
@@ -98,15 +101,37 @@ export const invoiceRouter = createRouter({
         orderBy: [desc(invoices.createdAt)],
         with: { creditNotes: true },
       });
-      return rows;
+      if (!(await istSteuerberater(ctx))) return rows;
+      const kunden = await db.query.customers.findMany();
+      return rows.map((r) => {
+        const pseudonym = pseudonymFuerKundeId(kunden, r.customerId);
+        return {
+          ...maskiereKundenSnapshot(r, pseudonym),
+          bemerkung: null,
+          pdfNotiz: null,
+          creditNotes: r.creditNotes.map((g) => maskiereKundenSnapshot(g, pseudonym)),
+        };
+      });
     }),
 
-  get: rechtQuery("abrechnung")
+  get: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
-    .query(({ input }) => ladeRechnungMitDetails(input.id)),
+    .query(async ({ input, ctx }) => {
+      const rechnung = await ladeRechnungMitDetails(input.id);
+      if (!rechnung || !(await istSteuerberater(ctx))) return rechnung;
+      const kunden = await getDb().query.customers.findMany();
+      const pseudonym = pseudonymFuerKundeId(kunden, rechnung.customerId);
+      const { customer: _patientenrelation, ...ohnePatientenrelation } = rechnung;
+      return {
+        ...maskiereKundenSnapshot(ohnePatientenrelation, pseudonym),
+        bemerkung: null,
+        pdfNotiz: null,
+        creditNotes: rechnung.creditNotes.map((g) => maskiereKundenSnapshot(g, pseudonym)),
+      };
+    }),
 
   /** Neuen Entwurf anlegen — Kundenadresse wird als Snapshot kopiert. */
-  createDraft: rechtQuery("abrechnung")
+  createDraft: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(
       z.object({
         customerId: z.number(),
@@ -130,7 +155,7 @@ export const invoiceRouter = createRouter({
       const heute = new Date();
       const faellig = new Date(heute);
       faellig.setDate(faellig.getDate() + zielTage);
-      const fmt = (d: Date) => d.toISOString().slice(0, 10);
+      const fmt = (d: Date) => datumBerlin(d);
 
       const standardBank = await db.query.bankAccounts.findFirst({
         where: eq(bankAccounts.istStandard, true),
@@ -156,8 +181,11 @@ export const invoiceRouter = createRouter({
     }),
 
   /** Entwurf speichern (Kopf + Positionen). Nicht-finalisierte Belege only. */
-  updateDraft: rechtQuery("abrechnung")
-    .input(z.object({ id: z.number(), kopf: kopfInput, items: z.array(itemInput) }))
+  updateDraft: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
+    .input(z.object({
+      id: z.number(), kopf: kopfInput, items: z.array(itemInput),
+      version: z.string().optional(), erzwingen: z.boolean().optional(),
+    }))
     .mutation(async ({ input }) => {
       const db = getDb();
       const rechnung = await db.query.invoices.findFirst({
@@ -167,6 +195,8 @@ export const invoiceRouter = createRouter({
       if (rechnung.status !== "entwurf") {
         throw new Error("Nur Entwürfe können bearbeitet werden (GoBD).");
       }
+      const { pruefeVersion } = await import("./lib/konflikt");
+      pruefeVersion(rechnung, input.version, input.erzwingen);
 
       const totals = computeTotals(
         input.items,
@@ -212,11 +242,12 @@ export const invoiceRouter = createRouter({
           );
         }
       });
-      return { ok: true };
+      const frisch = await db.query.invoices.findFirst({ where: eq(invoices.id, input.id) });
+      return { ok: true, updatedAt: frisch?.updatedAt ?? null };
     }),
 
   /** Finalisieren: Nummer vergeben, Snapshots einfrieren. Danach unveränderbar. */
-  finalize: rechtQuery("abrechnung")
+  finalize: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -365,7 +396,7 @@ export const invoiceRouter = createRouter({
   /** Proforma/Vorkasse in die Schlussrechnung umwandeln (Therapiedepot).
    *  Kopiert Positionen + Kunden-Snapshot in einen neuen Standard-Entwurf und
    *  hinterlegt die bereits gezahlte Vorkasse als Abschlag. */
-  inRechnungUmwandeln: rechtQuery("abrechnung")
+  inRechnungUmwandeln: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -391,7 +422,7 @@ export const invoiceRouter = createRouter({
       }
 
       const heute = new Date();
-      const fmt = (d: Date) => d.toISOString().slice(0, 10);
+      const fmt = (d: Date) => datumBerlin(d);
       const settings = await db.query.companySettings.findFirst({
         where: eq(companySettings.id, 1),
       });
@@ -448,7 +479,7 @@ export const invoiceRouter = createRouter({
 
   /** Offene (bezahlbare, noch nicht verrechnete) Vorkassen eines Patienten.
    *  Grundlage für „Vorkasse im Rechnungsentwurf anhängen". */
-  offeneVorkassen: rechtQuery("abrechnung")
+  offeneVorkassen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ customerId: z.number() }))
     .query(async ({ input }) => {
       const db = getDb();
@@ -478,7 +509,7 @@ export const invoiceRouter = createRouter({
 
   /** Vorkasse im Entwurf anhängen/ablösen — setzt proformaVonId + Abschlag
    *  (Abschlag = bisher auf die Vorkasse gezahlter Betrag). */
-  vorkasseSetzen: rechtQuery("abrechnung")
+  vorkasseSetzen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number(), proformaId: z.number().nullable() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -533,7 +564,7 @@ export const invoiceRouter = createRouter({
     }),
 
   /** Zahlungseingang verbuchen. */
-  markPaid: rechtQuery("abrechnung")
+  markPaid: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(
       z.object({
         id: z.number(),
@@ -554,14 +585,14 @@ export const invoiceRouter = createRouter({
         .update(invoices)
         .set({
           bezahltBetrag: input.betrag ?? rechnung.brutto,
-          bezahltAm: input.datum ?? new Date().toISOString().slice(0, 10),
+          bezahltAm: input.datum ?? heuteBerlin(),
         })
         .where(eq(invoices.id, input.id));
       return { ok: true };
     }),
 
   /** Zahlung zurücksetzen (Korrektur, z.B. falscher Betrag eingetragen). */
-  unmarkPaid: rechtQuery("abrechnung")
+  unmarkPaid: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       await getDb()
@@ -572,7 +603,7 @@ export const invoiceRouter = createRouter({
     }),
 
   /** Löschen nur im Entwurfsstadium — danach greift GoBD. */
-  delete: rechtQuery("abrechnung")
+  delete: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -616,7 +647,7 @@ export const invoiceRouter = createRouter({
     }),
 
   /** ReWaWi-Sync (1.5): Beleg duplizieren — Kopf + Positionen in einen neuen Entwurf. */
-  duplicate: rechtQuery("abrechnung")
+  duplicate: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -625,7 +656,7 @@ export const invoiceRouter = createRouter({
         with: { items: true },
       });
       if (!r) throw new Error("Rechnung nicht gefunden.");
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const [{ id }] = await db
         .insert(invoices)
         .values({
@@ -672,7 +703,7 @@ export const invoiceRouter = createRouter({
     }),
 
   /** ReWaWi-Sync (1.5): Archivieren/Entarchivieren — GoBD-sicher (Beleg bleibt). */
-  setArchiviert: rechtQuery("abrechnung")
+  setArchiviert: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number(), archiviert: z.boolean() }))
     .mutation(async ({ input }) => {
       await getDb()
@@ -683,7 +714,7 @@ export const invoiceRouter = createRouter({
     }),
 
   /** ReWaWi-Sync (1.5): Aktivitäts-Timeline einer Rechnung (Seitenpanel). */
-  aktivitaeten: rechtQuery("abrechnung")
+  aktivitaeten: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .query(async ({ input }) => {
       const db = getDb();
@@ -718,7 +749,7 @@ export const invoiceRouter = createRouter({
     }),
 
   /** Gutschrift (Storno) aus einer finalisierten Rechnung erzeugen. */
-  createCreditNote: rechtQuery("abrechnung")
+  createCreditNote: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ invoiceId: z.number(), grund: z.string().optional() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -736,7 +767,7 @@ export const invoiceRouter = createRouter({
         );
       }
 
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const [{ id }] = await db
         .insert(creditNotes)
         .values({

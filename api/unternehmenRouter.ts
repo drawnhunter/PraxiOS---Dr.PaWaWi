@@ -1,6 +1,6 @@
 // ── Company Control (v1.6): freie Kennwerte mit Beleg-Verknuepfung ──────────
 import { z } from "zod";
-import { createRouter, rechtQuery } from "./middleware";
+import { createRouter, rechtQueryEines } from "./middleware";
 import { getDb } from "./queries/connection";
 import { companyKennwerte, postEingang } from "@db/schema";
 import { asc, eq } from "drizzle-orm";
@@ -14,7 +14,7 @@ const kennwertInput = z.object({
 
 export const unternehmenRouter = createRouter({
   /** Freie Kennwerte inkl. Beleg-Name (falls verknuepft). */
-  kennwerte: rechtQuery("abrechnung").query(async () => {
+  kennwerte: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async () => {
     return getDb()
       .select({
         k: companyKennwerte,
@@ -25,7 +25,7 @@ export const unternehmenRouter = createRouter({
       .orderBy(asc(companyKennwerte.sortierung), asc(companyKennwerte.id));
   }),
 
-  kennwertAnlegen: rechtQuery("abrechnung").input(kennwertInput).mutation(async ({ input }) => {
+  kennwertAnlegen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).input(kennwertInput).mutation(async ({ input }) => {
     const [{ id }] = await getDb()
       .insert(companyKennwerte)
       .values({ ...input, postEingangId: input.postEingangId ?? null })
@@ -33,7 +33,7 @@ export const unternehmenRouter = createRouter({
     return { id };
   }),
 
-  kennwertAktualisieren: rechtQuery("abrechnung")
+  kennwertAktualisieren: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number(), data: kennwertInput }))
     .mutation(async ({ input }) => {
       await getDb()
@@ -43,7 +43,7 @@ export const unternehmenRouter = createRouter({
       return { ok: true };
     }),
 
-  kennwertLoeschen: rechtQuery("abrechnung")
+  kennwertLoeschen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       await getDb().delete(companyKennwerte).where(eq(companyKennwerte.id, input.id));
@@ -51,7 +51,7 @@ export const unternehmenRouter = createRouter({
     }),
 
   /** Waehlbare Belege aus dem Post Manager (fuer die Verknuepfung). */
-  belegAuswahl: rechtQuery("abrechnung").query(async () => {
+  belegAuswahl: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async () => {
     return getDb()
       .select({
         id: postEingang.id,

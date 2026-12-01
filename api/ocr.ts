@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 // OCR-Dienst: lokale Erkennung eingescannter Belege.
 // Läuft komplett auf dem eigenen Server (tesseract + pdftoppm im Docker-Image)
 // — keine Belegdaten verlassen das System.
@@ -188,7 +189,7 @@ export function extrahiereFelder(text: string): OcrFelder {
     if (tageM && rechnungsdatum.wert) {
       const d = new Date(rechnungsdatum.wert + "T00:00:00Z");
       d.setUTCDate(d.getUTCDate() + parseInt(tageM[1], 10));
-      faellig = { wert: d.toISOString().slice(0, 10), konfidenz: "mittel" };
+      faellig = { wert: datumBerlin(d), konfidenz: "mittel" };
     }
   }
 

@@ -53,6 +53,21 @@ export const companySettings = mysqlTable("company_settings", {
   // Mail-Pro (1.20.0): Typo-Autokorrektur + Undo-Send-Fenster (Sekunden)
   typoKorrektur: boolean("typo_korrektur").notNull().default(true),
   undoSendeSekunden: int("undo_sende_sekunden").notNull().default(0),
+  // Notfall-Löschordner (ReWaWi v1.20.5, Bus #104): gelöschte Mails wandern erst hierhin
+  notfallOrdnerAktiv: boolean("notfall_ordner_aktiv").notNull().default(true),
+  notfallStunden: int("notfall_stunden").notNull().default(24),
+  // Papierkorb-Aufbewahrung in Tagen (ReWaWi v1.21.7) — danach automatisch endgültig löschen
+  papierkorbTage: int("papierkorb_tage").notNull().default(14),
+  // Übersetzungs-Engine (ReWaWi v1.22.1): selbst-gehostetes LibreTranslate
+  // (PaWaWi: TRANSLATE_URL aus der Umgebung hat Vorrang, siehe api/lib/uebersetzen.ts)
+  libretranslateUrl: varchar("libretranslate_url", { length: 255 }),
+  // DSGVO-Blockliste für den Beleg-Import (ReWaWi #217): kommagetrennte Stichworte
+  belegBlockliste: text("beleg_blockliste"),
+  // Standard-Absenderkonto (ReWaWi v1.21.2, Bus #172): getrennt vom E-Rechnungs-Empfangskonto
+  standardKontoId: bigint("standard_konto_id", { mode: "number", unsigned: true }),
+  // Kanzlei / Bank
+  steuerberaterEmail: varchar("steuerberater_email", { length: 320 }),
+  bankKonto: varchar("bank_konto", { length: 10 }),
   // Rechnungsnummern-Präfix (1.20.2): war „RK" hart codiert (Dr.ReWaWi-Erbe).
   // Format bleibt „<PRÄFIX> NN JJJJ"; GoBD: Änderung wirkt nur auf NEUE Rechnungen.
   rechnungsPrefix: varchar("rechnungs_prefix", { length: 20 }).notNull().default("R"),
@@ -414,6 +429,7 @@ export const products = mysqlTable("products", {
   ustSatz: int("ust_satz").notNull().default(19),
   aktiv: boolean("aktiv").notNull().default(true),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
 });
 
 // Sonderpreise: abweichender VK (Kunde) bzw. EK (Lieferant) je Produkt
@@ -1187,6 +1203,15 @@ export const incomingInvoices = mysqlTable(
     ust: decimal("ust", { precision: 12, scale: 2 }).notNull(),
     brutto: decimal("brutto", { precision: 12, scale: 2 }).notNull(),
     waehrung: varchar("waehrung", { length: 10 }).notNull().default("EUR"),
+    typ: varchar("typ", { length: 20 }).notNull().default("rechnung"), // rechnung / gutschrift
+    betragBank: decimal("betrag_bank", { precision: 12, scale: 2 }), // EUR-Ist bei Fremdwährung
+    // Teilzahlung: Summe der zugebuchten Zahlungen; bezahltAm gilt nur,
+    // wenn bezahltBetrag >= brutto
+    bezahltBetrag: decimal("bezahlt_betrag", { precision: 12, scale: 2 }).notNull().default("0"),
+    // Beleg-Freigabe light: neu → geprueft → freigegeben
+    freigabe: varchar("freigabe", { length: 20 }).notNull().default("neu"),
+    freigegebenAm: timestamp("freigegeben_am"),
+    freigegebenVon: varchar("freigegeben_von", { length: 100 }),
     // Kontierung (DATEV Eingangsseite): Aufwandskonto + Gegenkonto (Kreditor)
     konto: varchar("konto", { length: 10 }),
     gegenkonto: varchar("gegenkonto", { length: 10 }),
@@ -1198,10 +1223,38 @@ export const incomingInvoices = mysqlTable(
     kategorieId: bigint("kategorie_id", { mode: "number", unsigned: true }),
     belegBase64: text("beleg_base64"), // Beleg-Datei (PDF/JPG) als base64 — GoBD-Archiv in der DB
     belegMime: varchar("beleg_mime", { length: 60 }),
+    // Persistenter OCR-Text (ReWaWi v1.20.2, PaWaWi-Modell documents.ocr_*):
+    // einmal extrahiert, dauerhaft suchbar — kein Re-OCR pro Anfrage
+    ocrText: text("ocr_text"),
+    ocrStatus: varchar("ocr_status", { length: 10 }), // text / ocr / keiner
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
-  (t) => [uniqueIndex("incoming_eindeutig").on(t.lieferantName, t.nummer)],
+  (t) => [uniqueIndex("incoming_eindeutig").on(t.lieferantName, t.nummer, t.typ)],
 );
+
+// ── Klärungen am Beleg (Kanzlei-Arbeitsplatz): Rückfrage der Kanzlei,
+// Antwort des Mandanten, Status offen → beantwortet → geklaert
+export const belegKlaerungen = mysqlTable("beleg_klaerungen", {
+  id: serial("id").primaryKey(),
+  incomingInvoiceId: bigint("incoming_invoice_id", { mode: "number", unsigned: true }).notNull()
+    .references(() => incomingInvoices.id, { onDelete: "cascade" }),
+  frage: text("frage").notNull(),
+  antwort: text("antwort"),
+  status: varchar("status", { length: 20 }).notNull().default("offen"),
+  frageVon: varchar("frage_von", { length: 100 }).notNull(),
+  antwortVon: varchar("antwort_von", { length: 100 }),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+});
+
+// ── Kanzlei-Zugriffsprotokoll (GoBD): jeder lesende Zugriff der Rolle kanzlei ─
+export const kanzleiLog = mysqlTable("kanzlei_log", {
+  id: serial("id").primaryKey(),
+  userId: bigint("user_id", { mode: "number", unsigned: true }).references(() => users.id, { onDelete: "set null" }),
+  benutzername: varchar("benutzername", { length: 100 }),
+  pfad: varchar("pfad", { length: 255 }).notNull(),
+  erstelltAm: timestamp("erstellt_am").notNull().defaultNow(),
+});
 
 export const lagerBewegungen = mysqlTable("lager_bewegungen", {
   id: serial("id").primaryKey(),
@@ -1256,6 +1309,7 @@ export const kontenrahmen = mysqlTable(
 export const kategorien = mysqlTable("kategorien", {
   id: serial("id").primaryKey(),
   name: varchar("name", { length: 100 }).notNull(),
+  typ: varchar("typ", { length: 10 }).notNull().default("ausgabe"),
   konto: varchar("konto", { length: 10 }),
   ustSatz: int("ust_satz").notNull().default(19),
   sortierung: int("sortierung").notNull().default(0),
@@ -1273,6 +1327,7 @@ export const emailKonten = mysqlTable("email_konten", {
   passwortEnc: varchar("passwort_enc", { length: 500 }).notNull(),
   ordner: varchar("ordner", { length: 100 }).notNull().default("INBOX"),
   ordnerListe: text("ordner_liste"), // JSON: entdeckte Fächer (auto beim ersten Sync)
+  uidvaliditaet: text("uidvaliditaet"), // JSON {ordner: uidValidity} — bei Server-Wechsel Cache-Invalidierung (ReWaWi v1.20.4, #98)
   smtpHost: varchar("smtp_host", { length: 255 }),
   smtpPort: int("smtp_port"),
   smtpBenutzer: varchar("smtp_benutzer", { length: 255 }),
@@ -1282,6 +1337,9 @@ export const emailKonten = mysqlTable("email_konten", {
   // Pro-Konto-Signaturen (1.20.0, Sync ReWaWi): schlagen die globale Signatur
   signaturNeu: text("signatur_neu"),
   signaturAntwort: text("signatur_antwort"),
+  // Signatur-Steuerung (ReWaWi v1.22.0): pro Konto an/aus + Platzierung unten/über Zitat
+  signaturAktiv: boolean("signatur_aktiv").notNull().default(true),
+  signaturPosition: varchar("signatur_position", { length: 10 }).notNull().default("unten"),
   // Abwesenheitsnotiz (1.20.0): serverseitig, Frequenz-Limit 1×/4 Tage je Absender
   abwesenheitAktiv: boolean("abwesenheit_aktiv").notNull().default(false),
   abwesenheitVon: varchar("abwesenheit_von", { length: 10 }),
@@ -1316,6 +1374,13 @@ export const mailMails = mysqlTable(
     anhaenge: text("anhaenge"), // JSON: [{name, mime, groesse, postEingangId?}]
     gelesen: boolean("gelesen").notNull().default(false),
     markiert: boolean("markiert").notNull().default(false),
+    // Papierkorb (ReWaWi v1.21.7): weiches Löschen — gesetzt = im Papierkorb, NULL = aktiv
+    geloeschtAm: timestamp("geloescht_am"),
+    // Übersetzung (ReWaWi v1.22.1): gecachte deutsche Übersetzung des Mailtexts
+    uebersetzungDeutsch: text("uebersetzung_deutsch"),
+    uebersetzungAm: timestamp("uebersetzung_am"),
+    // ReWaWi #213: Fehler der IMAP-Gesendet-Ablage (sichtbar in der Mail-Ansicht, nie still)
+    ablageFehler: text("ablage_fehler"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
   },
   (t) => [
@@ -1356,6 +1421,9 @@ export const mailEntwuerfe = mysqlTable("mail_entwuerfe", {
   versandFehler: text("versand_fehler"),
   // Geplante Zustellung (1.20.0): Undo-Send (Sekunden) + Senden-Später (Datum/Zeit)
   geplantesSendenAm: timestamp("geplantes_senden_am"),
+  versandVersuche: int("versand_versuche").notNull().default(0), // Retry-Zähler (ReWaWi v1.20.4)
+  // Papierkorb (ReWaWi v1.21.7): weiches Löschen auch für Entwürfe
+  geloeschtAm: timestamp("geloescht_am"),
   updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
@@ -1394,6 +1462,28 @@ export const kontakte = mysqlTable(
   },
   (t) => [uniqueIndex("kontakte_email_uniq").on(t.email)],
 );
+
+// ── Kalender-Termine (ReWaWi-Sync, Namespace kalenderTermine) ───────────────
+// Einfache Termine mit ICS-Feed; Quelle u. a. Mail-iCal-Karten (quelle=mail).
+// Bewusst getrennt von den Praxiswochen-Terminen (plan_entries).
+export const termine = mysqlTable("termine", {
+  id: serial("id").primaryKey(),
+  datum: date("datum", { mode: "string" }).notNull(),
+  startZeit: varchar("start_zeit", { length: 5 }), // HH:MM oder null = ganztägig
+  endZeit: varchar("end_zeit", { length: 5 }),
+  titel: varchar("titel", { length: 255 }).notNull(),
+  beschreibung: text("beschreibung"),
+  farbe: varchar("farbe", { length: 12 }),
+  quelle: varchar("quelle", { length: 40 }).notNull().default("manuell"), // manuell / mail / beleg / agent
+  mailId: bigint("mail_id", { mode: "number", unsigned: true }),
+  kundenId: bigint("kunden_id", { mode: "number", unsigned: true }), // Kundenbezug (ReWaWi v1.17.0)
+  erinnereAm: timestamp("erinnere_am"), // Erinnerung (ICS-VALARM)
+  serie: varchar("serie", { length: 20 }), // woechentlich/14taegig/monatlich
+  serieId: varchar("serie_id", { length: 36 }), // gemeinsame Kennung aller Vorkommen einer Serie
+  erstelltVon: varchar("erstellt_von", { length: 40 }).notNull().default("mensch"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+});
 
 // ── Posteingang (Post Manager): gescannte Belege & Dokumente ────────────────
 // Der Beleg (base64 in MEDIUMTEXT) liegt unveränderbar in der DB — mysqldump
@@ -1521,6 +1611,19 @@ export const agentLog = mysqlTable("agent_log", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
+// ── Bank-Regeln: Auto-Kategorisierung (Muster auf name/zweck) ──────────────
+export const bankRegeln = mysqlTable("bank_regeln", {
+  id: serial("id").primaryKey(),
+  kategorieId: bigint("kategorie_id", { mode: "number", unsigned: true })
+    .notNull()
+    .references(() => kategorien.id, { onDelete: "cascade" }),
+  pattern: varchar("pattern", { length: 500 }).notNull(),
+  feld: mysqlEnum("feld", ["name", "zweck"]).notNull().default("name"),
+  prio: int("prio").notNull().default(10),
+  aktiv: boolean("aktiv").notNull().default(true),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
 export const bankTransaktionen = mysqlTable(
   "bank_transaktionen",
   {
@@ -1540,6 +1643,7 @@ export const bankTransaktionen = mysqlTable(
     saldoNach: decimal("saldo_nach", { precision: 14, scale: 2 }),
     hash: varchar("hash", { length: 64 }).notNull(), // Duplikat-Erkennung je Konto
     quellId: varchar("quell_id", { length: 40 }), // Anbieter-ID (z. B. SumUp) — formatübergreifende Duplikat-Erkennung
+    kategorieId: bigint("kategorie_id", { mode: "number", unsigned: true }), // Kontierung (DATEV)
     status: mysqlEnum("status", ["offen", "zugeordnet", "ignoriert"]).notNull().default("offen"),
     invoiceId: bigint("invoice_id", { mode: "number", unsigned: true }).references(
       () => invoices.id,
@@ -1557,6 +1661,7 @@ export const bankTransaktionen = mysqlTable(
   (t) => [
     uniqueIndex("bank_tx_hash_uniq").on(t.bankAccountId, t.hash),
     index("bank_tx_quell_idx").on(t.quellId),
+    index("bank_tx_kategorie_idx").on(t.kategorieId),
     index("bank_tx_konto_datum").on(t.bankAccountId, t.datum),
     index("bank_tx_status").on(t.status),
   ],

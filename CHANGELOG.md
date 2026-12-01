@@ -1,5 +1,36 @@
 # Changelog — PraxiOS
 
+## [1.32.0] — 2026-12-01 — Mail, Banking, Kanzlei und Menü-Sync mit ReWaWi v1.22.6
+
+### Mail komplett aus ReWaWi
+- **Vollständige Mail-Übernahme**: IMAP-Härtung (UIDVALIDITY, UTF-7, Anhang-Nachladen), Suche mit Operatoren und Relevanz, Papierkorb mit Aufbewahrungsfrist, `.eml`-Export, Browser-Popup, Compose-Editor mit Vollbild und Dirty-State, Empfänger-Chips, Signaturdialog, Split-Buttons und Anhangsvorschau
+- **Übersetzung**: selbst gehostetes LibreTranslate mit `TRANSLATE_URL` zuerst, Container-Fallback, 300-s-Timeout, Absatz-Chunking und Fortschrittsanzeige/Streaming; Druck respektiert die Übersetzung. `translation_cache` wird jetzt ebenfalls per Selbst-Migration angelegt und Cache-Zugriffe sind best-effort abgesichert
+- **Versandzuverlässigkeit**: Queue inkl. Retry-Backoff, `status=gesendet` statt Löschung, Signaturregel #174 und strukturierter Plain-Text; Boot startet Queue, Papierkorb-Purge und Notfall-Bereinigung
+- **Review-Härtung**: echte Ziel-UIDs nach IMAP-Moves inklusive Message-ID-Fallback, Notfall-Retention ab Verschiebezeit, exakte Ordneraktionen ohne Prefix-Treffer und Gesendet-Anhänge als archivierte Posteingang-Referenzen. Weich gelöschte Entwürfe werden nie versendet; Postfachfreigaben gelten auch für Entwürfe, Papierkorb, Downloads und Einzelaktionen
+- **PaWaWi-Adapter bleiben erhalten**: `rechtQuery`, Gmail/GMX/WEB.DE-Presets, `SmtpPaket`, `ocr_status`, QES/Rezepte/Pläne/Portal und die getrennte Praxis-Kalenderdomäne. ReWaWi-Termine laufen als `kalenderTermine`
+
+### Banking, Belege und Kanzlei
+- **Eingangsrechnungen**: Teilzahlung, Freigabe-Workflow, persistente OCR-Texte, Bulk-Upload und Badges
+- **Bankregeln und Kategorien**: Auto-Kategorisierung, Regel-Engine, Konto-/USt-Kontext, Teilzahlungen und Duplikat-Dialog
+- **Berichtszentrale**: 12 Berichte als JSON/CSV/PDF, rabattgenaue Kontierungsübersicht über den gemeinsamen Cent-Rechenkern, Steuerberater-Paket inkl. ZIP/Belegtransfer-XML
+- **DATEV- und Restbetrag-Härtung**: kategorisierte Bankbuchungen erhalten explizit die korrekte Soll/Haben-Richtung und BU-Schlüssel; finalisierte Teilgutschriften mindern offene Posten konsistent in Berichten, Statistik, Liquidität, Mahnwesen, Bank-Matching, Agent-API und UI
+- **Kanzlei/Klärungen**: eigene Gruppenrechte `kanzlei` und `steuerberater` mit globaler Finanz-Allowlist und GoBD-`kanzlei_log`; Steuerberater erhält keine Belegdokumente und nur pseudonymisierte Patientennamen in DATEV-/Berichtsexporten, Patientenakte bleibt ausgeschlossen. Kalender-/ICS-/Support-/JWT-Secrets werden für externe Buchhaltung nicht mehr ausgeliefert
+- **Optimistic Locking**: `version`/`erzwingen` in Rechnungen, Produkten und Bestellungen plus Konfliktdialog; `products.updated_at` als Versionsmarke
+- **Agent-API-Backfill** für Belege, Kategorien/Regeln, Bank, Berichte/UStVA/StB, Klärungen, Zahlungen, Unternehmen und Posteingang
+
+### Menü und Datumslogik
+- Generische Gruppenfolge an ReWaWi: Posteingang, Verkauf, Einkauf & Bank, Stammdaten plus eigene Praxisgruppe. Angebote, Lieferscheine, Bestellungen, Lieferanten, Statistik, Berichte, Klärungsfälle und Kanzlei sind jetzt sichtbar; `/kunden` ist eindeutig Customers statt Patients
+- **`heuteBerlin`/`datumBerlin`/`tageAddieren`** für Rechnungs-, Beleg-, Termin- und Kalenderdaten inklusive Mitternacht und Sommer-/Winterzeit
+
+### Migration
+- Neue Tabellen `bank_regeln`, `beleg_klaerungen`, `kanzlei_log`, `termine` und `translation_cache`; neue Mail-/Beleg-/Settings-Spalten inklusive Papierkorb, Signatursteuerung, UIDVALIDITY, Freigabe und Teilzahlung
+- `incoming_eindeutig` enthält jetzt den Belegtyp, damit Rechnung und Gutschrift desselben Lieferanten mit gleicher Nummer koexistieren können; Bestands-Index wird automatisch umgebaut
+
+### Verifikation
+- TypeScript strict, 173/173 Vitest-Tests, Produktionsbuild und Boot-Check; zusätzlich Menü-, Datums-, Übersetzungs-, Kanzlei-, DATEV-, Secret-, Mail- und Restbetrag-Regressionstests nach zwei unabhängigen Review-Runden
+
+---
+
 ## [1.31.1] — 2026-11-27 — Hotfix: Entwurf-Queue beim Boot starten
 
 ### Behoben

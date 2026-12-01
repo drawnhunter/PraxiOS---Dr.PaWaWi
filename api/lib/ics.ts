@@ -1,3 +1,4 @@
+import { datumBerlin } from "./datum";
 // ── PraxiOS: ICS-Feed (iCalendar, RFC 5545) für Google/Outlook-Abo ─────────
 // Reine Erzeugung, testbar. Floating Local Time + X-WR-TIMEZONE (Europe/Berlin).
 
@@ -102,7 +103,7 @@ function icsDatum(iso: string): string {
 function plusTag(iso: string): string {
   const d = new Date(iso + "T00:00:00Z");
   d.setUTCDate(d.getUTCDate() + 1);
-  return icsDatum(d.toISOString().slice(0, 10));
+  return icsDatum(datumBerlin(d));
 }
 function geldFmt(dec: string): string {
   return `${Number(dec).toFixed(2).replace(".", ",")} €`;

@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./lib/datum";
 import { z } from "zod";
 import {
   createRouter,
@@ -85,7 +86,7 @@ export const purchaseOrderRouter = createRouter({
       });
       if (!lieferant) throw new Error("Lieferant nicht gefunden.");
 
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const [{ id }] = await db
         .insert(purchaseOrders)
         .values({
@@ -103,7 +104,10 @@ export const purchaseOrderRouter = createRouter({
     }),
 
   updateDraft: rechtQuery("abrechnung")
-    .input(z.object({ id: z.number(), kopf: kopfInput, items: z.array(itemInput) }))
+    .input(z.object({
+      id: z.number(), kopf: kopfInput, items: z.array(itemInput),
+      version: z.string().optional(), erzwingen: z.boolean().optional(),
+    }))
     .mutation(async ({ input }) => {
       const db = getDb();
       const bestellung = await db.query.purchaseOrders.findFirst({
@@ -113,6 +117,8 @@ export const purchaseOrderRouter = createRouter({
       if (bestellung.status !== "entwurf") {
         throw new Error("Nur Entwürfe können bearbeitet werden.");
       }
+      const { pruefeVersion } = await import("./lib/konflikt");
+      pruefeVersion(bestellung, input.version, input.erzwingen);
 
       const totals = computeTotals(input.items);
 
@@ -147,7 +153,8 @@ export const purchaseOrderRouter = createRouter({
           );
         }
       });
-      return { ok: true };
+      const frisch = await db.query.purchaseOrders.findFirst({ where: eq(purchaseOrders.id, input.id) });
+      return { ok: true, updatedAt: frisch?.updatedAt ?? null };
     }),
 
   /** Abschicken: Nummer vergeben, einfrieren. */
@@ -226,7 +233,7 @@ export const purchaseOrderRouter = createRouter({
           status: input.status,
           geliefertAm:
             input.status === "geliefert"
-              ? (input.datum ?? new Date().toISOString().slice(0, 10))
+              ? (input.datum ?? heuteBerlin())
               : null,
         })
         .where(eq(purchaseOrders.id, input.id));

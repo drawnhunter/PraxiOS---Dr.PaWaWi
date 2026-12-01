@@ -5,7 +5,7 @@
 import { z } from "zod";
 import Papa from "papaparse";
 import { createHash } from "node:crypto";
-import { createRouter, rechtQuery } from "./middleware";
+import { createRouter, istSteuerberater, rechtQueryEines } from "./middleware";
 import { getDb } from "./queries/connection";
 import {
   bankAccounts,
@@ -13,12 +13,15 @@ import {
   bankTransaktionen,
   invoices,
   incomingInvoices,
+  kategorien,
 } from "@db/schema";
 import { and, asc, desc, eq, gte, lte, isNull, or, sql } from "drizzle-orm";
 import { erstelleKontoauszugPdf } from "./pdfKontoauszug";
+import { maskiereKundentext } from "./lib/pseudonym";
+import { ladeGutschriftSummen, offenerRechnungsbetrag } from "./queries/invoicing";
 
 // ── CSV-Parsing (aus dem bisherigen bankImportRouter, erweitert) ───────────
-function parseCsv(csvText: string): Record<string, string>[] {
+export function parseCsv(csvText: string): Record<string, string>[] {
   const text = csvText.replace(/^﻿/, "");
   const res = Papa.parse<Record<string, string>>(text, {
     header: true,
@@ -50,7 +53,7 @@ const KANDIDATEN = {
   saldo: ["saldo", "kontostand", "endsaldo", "kontostand in eur", "balance"],
 };
 
-function errate(spalten: string[]): Mapping & { vorlage: string } {
+export function errate(spalten: string[]): Mapping & { vorlage: string } {
   const lower = spalten.map((s) => s.toLowerCase());
   const finde = (liste: string[]) => {
     for (const k of liste) {
@@ -150,7 +153,7 @@ interface Zeile {
   txId?: string;
 }
 
-function parseZeilen(rows: Record<string, string>[], m: Mapping): Zeile[] {
+export function parseZeilen(rows: Record<string, string>[], m: Mapping): Zeile[] {
   return rows
     .map((row) => {
       const betrag = betragLesen(row[m.betrag] ?? "");
@@ -189,7 +192,7 @@ function sumUpName(referenz: string): string {
   return t.replace(/\s{2,}/g, " ").trim();
 }
 
-function parseSumUpVollZeilen(rows: Record<string, string>[]): { zeilen: Zeile[]; uebersprungen: number } {
+export function parseSumUpVollZeilen(rows: Record<string, string>[]): { zeilen: Zeile[]; uebersprungen: number } {
   const zeilen: Zeile[] = [];
   let uebersprungen = 0;
   for (const row of rows) {
@@ -290,9 +293,12 @@ type Vorschlag =
 export async function autoMatch(z: Zeile): Promise<Vorschlag | null> {
   const db = getDb();
   if (z.betrag > 0) {
-    const offene = await db.select().from(invoices).where(eq(invoices.status, "finalisiert"));
+    const [offene, gutschriften] = await Promise.all([
+      db.select().from(invoices).where(eq(invoices.status, "finalisiert")),
+      ladeGutschriftSummen(),
+    ]);
     const liste = offene
-      .map((r) => ({ id: r.id, nummer: r.nummer!, kunde: r.kundeName, offen: Number(r.brutto) - Number(r.bezahltBetrag) }))
+      .map((r) => ({ id: r.id, nummer: r.nummer!, kunde: r.kundeName, offen: offenerRechnungsbetrag(r, gutschriften) }))
       .filter((r) => r.offen > 0.004);
     // 1) Rechnungsnummer im Text
     const imText = liste.find((r) => z.zweck.includes(r.nummer) || z.name.includes(r.nummer));
@@ -345,7 +351,8 @@ async function bucheAufRechnung(invoiceId: number, betrag: number, datum: string
   const db = getDb();
   const r = await db.query.invoices.findFirst({ where: eq(invoices.id, invoiceId) });
   if (!r || r.status !== "finalisiert") throw new Error("Rechnung nicht gefunden oder nicht finalisiert.");
-  const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+  const gutschriften = await ladeGutschriftSummen();
+  const offen = offenerRechnungsbetrag(r, gutschriften);
   if (offen <= 0.004) throw new Error(`Rechnung ${r.nummer} ist bereits vollständig bezahlt.`);
   const verbucht = Math.min(betrag, offen);
   await db
@@ -355,16 +362,25 @@ async function bucheAufRechnung(invoiceId: number, betrag: number, datum: string
   return verbucht;
 }
 
-async function bucheAufEingangsrechnung(incomingId: number, datum: string): Promise<void> {
+async function bucheAufEingangsrechnung(incomingId: number, datum: string, betrag?: number): Promise<void> {
   const db = getDb();
   const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, incomingId) });
   if (!r) throw new Error("Eingangsrechnung nicht gefunden.");
   if (r.bezahltAm) throw new Error(`Eingangsrechnung ${r.nummer} ist bereits als bezahlt markiert.`);
-  await db.update(incomingInvoices).set({ bezahltAm: datum }).where(eq(incomingInvoices.id, incomingId));
+  // v1.21.4 (Bus #177): Teilzahlungsstand mitführen — übersteigt die Bankbuchung
+  // den Rest, gilt der Beleg als voll bezahlt (Überzahlung = Gutschrift-Thema, UI zeigt offen=0)
+  const brutto = Number(r.brutto);
+  const bisher = Number(r.bezahltBetrag ?? 0);
+  const neu = betrag !== undefined ? Math.min(brutto, bisher + Math.abs(betrag)) : brutto;
+  const voll = neu + 0.004 >= brutto;
+  await db
+    .update(incomingInvoices)
+    .set({ bezahltBetrag: neu.toFixed(2), bezahltAm: voll ? datum : null })
+    .where(eq(incomingInvoices.id, incomingId));
 }
 
 /** Gemeinsame Persistenz + Auto-Match-Vorschau für CSV- und PDF-Import. */
-async function persistiereUndMatche(
+export async function persistiereUndMatche(
   bankAccountId: number,
   dateiname: string,
   vorlage: string,
@@ -412,12 +428,6 @@ async function persistiereUndMatche(
     .set({ zeilen: neu.length, duplikate, summeEin: summeEin.toFixed(2), summeAus: summeAus.toFixed(2) })
     .where(eq(bankImporte.id, importId));
 
-  // Webhook (1.14.0): neue Buchungen an registrierte URLs melden (fire-and-forget)
-  if (neu.length > 0) {
-    const { webhookFeuern } = await import("./agentRouter");
-    webhookFeuern("bankbuchung.neu", { importId, bankAccountId, anzahl: neu.length }).catch(() => undefined);
-  }
-
   // Auto-Match nur fuer neue, noch offene Transaktionen
   const vorschau = [] as {
     transaktionId: number; datum: string; name: string; zweck: string;
@@ -428,6 +438,19 @@ async function persistiereUndMatche(
       transaktionId: id, datum: z.datum, name: z.name, zweck: z.zweck,
       betrag: z.betrag, gebuehr: z.gebuehr, vorschlag: await autoMatch(z),
     });
+  }
+  // Webhook: bankbuchung.neu (kompakt: nur Zählung + IDs, kein Klartext-Feuerwerk)
+  if (neu.length > 0) {
+    import("./lib/webhooks")
+      .then(({ feuereWebhooks }) =>
+        feuereWebhooks("bankbuchung.neu", {
+          bankAccountId,
+          importId,
+          anzahl: neu.length,
+          transaktionIds: neu.map((n) => n.id),
+        }),
+      )
+      .catch(() => undefined);
   }
   return {
     importId,
@@ -459,7 +482,15 @@ export async function zuordnungLoesenIntern(transaktionId: number): Promise<{ ok
     }
   }
   if (t.incomingInvoiceId) {
-    await db.update(incomingInvoices).set({ bezahltAm: null }).where(eq(incomingInvoices.id, t.incomingInvoiceId));
+    // v1.21.4: gebuchten Betrag vom Teilzahlungsstand abziehen (wie bei Ausgangsrechnungen)
+    const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, t.incomingInvoiceId) });
+    if (r) {
+      const neu = Math.max(0, Number(r.bezahltBetrag ?? 0) - (gebucht > 0 ? gebucht : Number(r.brutto)));
+      await db
+        .update(incomingInvoices)
+        .set({ bezahltBetrag: neu.toFixed(2), bezahltAm: null })
+        .where(eq(incomingInvoices.id, r.id));
+    }
   }
   await db
     .update(bankTransaktionen)
@@ -470,7 +501,7 @@ export async function zuordnungLoesenIntern(transaktionId: number): Promise<{ ok
 
 export const bankTransaktionenRouter = createRouter({
   /** Schritt 1 (Import): Spalten erkennen + Mapping vorschlagen. */
-  spaltenErkennen: rechtQuery("abrechnung")
+  spaltenErkennen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ csvText: z.string().min(1) }))
     .mutation(({ input }) => {
       const rows = parseCsv(input.csvText);
@@ -481,7 +512,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Schritt 2: Importieren — persistiert alle Zeilen, liefert Vorschau mit Auto-Matches. */
-  importieren: rechtQuery("abrechnung")
+  importieren: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ bankAccountId: z.number(), dateiname: z.string().min(1).max(255), csvText: z.string().min(1), mapping: mappingInput }))
     .mutation(async ({ input }) => {
       const csvRows = parseCsv(input.csvText);
@@ -497,7 +528,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** SumUp Geschäftskonto: Kontoauszug als PDF (Textebene, keine OCR nötig). */
-  importierenPdf: rechtQuery("abrechnung")
+  importierenPdf: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({
       bankAccountId: z.number(),
       dateiname: z.string().min(1).max(255),
@@ -506,7 +537,7 @@ export const bankTransaktionenRouter = createRouter({
     .mutation(async ({ input }) => {
       const { liesSumUpKontoauszug } = await import("./lib/sumupKontoauszug");
       const puffer = new Uint8Array(Buffer.from(input.pdfBase64, "base64"));
-      const { zeilen, uebersprungen, meta } = await liesSumUpKontoauszug(puffer);
+      const { zeilen, uebersprungen, uebersprungeneZeilen, meta } = await liesSumUpKontoauszug(puffer);
       const ergebnis = await persistiereUndMatche(
         input.bankAccountId,
         input.dateiname,
@@ -514,11 +545,11 @@ export const bankTransaktionenRouter = createRouter({
         zeilen,
         uebersprungen,
       );
-      return { ...ergebnis, auszugMeta: meta };
+      return { ...ergebnis, uebersprungeneZeilen, auszugMeta: meta };
     }),
 
   /** Schritt 3: Ausgewaehlte Auto-Vorschlaege buchen (Batch). */
-  zuordnungenBuchen: rechtQuery("abrechnung")
+  zuordnungenBuchen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(
       z.object({
         zuordnungen: z.array(z.object({
@@ -543,7 +574,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Konto-Karten: Saldo, offene Posten, letzter Import je aktivem Konto. */
-  kontenUebersicht: rechtQuery("abrechnung").query(async () => {
+  kontenUebersicht: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async () => {
     const db = getDb();
     const konten = await db
       .select()
@@ -560,12 +591,14 @@ export const bankTransaktionenRouter = createRouter({
         })
         .from(bankTransaktionen)
         .where(eq(bankTransaktionen.bankAccountId, k.id));
-      // Saldo: letzter bekannter saldo_nach (nach Datum+ID), sonst Summe aller Buchungen
+      // Saldo: letzter bekannter saldo_nach — Bus #176/#177: bei Tagesgleichheit
+      // gewinnt der neueste Import (desc importId), darin die niedrigste id
+      // (Importreihenfolge ist „neueste zuerst"), sonst Summe aller Buchungen
       const letzteSaldo = await db
         .select({ saldo: bankTransaktionen.saldoNach })
         .from(bankTransaktionen)
         .where(and(eq(bankTransaktionen.bankAccountId, k.id), sql`${bankTransaktionen.saldoNach} IS NOT NULL`))
-        .orderBy(desc(bankTransaktionen.datum), desc(bankTransaktionen.id))
+        .orderBy(desc(bankTransaktionen.datum), desc(bankTransaktionen.importId), asc(bankTransaktionen.id))
         .limit(1);
       const letzterImport = await db
         .select({ am: bankImporte.createdAt, dateiname: bankImporte.dateiname })
@@ -587,7 +620,7 @@ export const bankTransaktionenRouter = createRouter({
   }),
 
   /** Transaktionsliste mit Filtern. */
-  liste: rechtQuery("abrechnung")
+  liste: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(
       z.object({
         bankAccountId: z.number(),
@@ -598,15 +631,16 @@ export const bankTransaktionenRouter = createRouter({
         q: z.string().nullish(),
       }),
     )
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const db = getDb();
+      const stb = await istSteuerberater(ctx);
       const bed = [eq(bankTransaktionen.bankAccountId, input.bankAccountId)];
       if (input.status !== "alle") bed.push(eq(bankTransaktionen.status, input.status));
       if (input.richtung === "ein") bed.push(gte(bankTransaktionen.betrag, "0.005"));
       if (input.richtung === "aus") bed.push(lte(bankTransaktionen.betrag, "-0.005"));
       if (input.von) bed.push(gte(bankTransaktionen.datum, input.von));
       if (input.bis) bed.push(lte(bankTransaktionen.datum, input.bis));
-      if (input.q?.trim()) {
+      if (!stb && input.q?.trim()) {
         const q = `%${input.q.trim()}%`;
         bed.push(sql`(${bankTransaktionen.name} LIKE ${q} OR ${bankTransaktionen.zweck} LIKE ${q})`);
       }
@@ -624,18 +658,39 @@ export const bankTransaktionenRouter = createRouter({
         .where(and(...bed))
         .orderBy(desc(bankTransaktionen.datum), desc(bankTransaktionen.id))
         .limit(2000);
-      return rows;
+      if (!stb) return rows;
+      const kunden = await db.query.customers.findMany();
+      const maskiert = rows.map((r) => ({
+        ...r,
+        t: {
+          ...r.t,
+          name: r.t.name ? maskiereKundentext(r.t.name, kunden) : r.t.name,
+          zweck: r.t.zweck ? maskiereKundentext(r.t.zweck, kunden) : r.t.zweck,
+        },
+        rechnungKunde: r.rechnungKunde ? maskiereKundentext(r.rechnungKunde, kunden) : null,
+      }));
+      // Suche erst nach der Maskierung: Klarname wird weder ausgegeben noch
+      // über einen Treffer/Nicht-Treffer-Seitenkanal bestätigt.
+      const q = input.q?.trim().toLowerCase();
+      if (!q) return maskiert;
+      return maskiert.filter((r) =>
+        [r.t.name, r.t.zweck, r.rechnungKunde, r.eingangLieferant]
+          .some((wert) => wert?.toLowerCase().includes(q))
+      );
     }),
 
   /** Offene Ziele fuer den Zuordnungs-Dialog (Ausgangs- oder Eingangsrechnungen). */
-  offeneZiele: rechtQuery("abrechnung")
+  offeneZiele: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ typ: z.enum(["ausgang", "eingang"]) }))
     .query(async ({ input }) => {
       const db = getDb();
       if (input.typ === "ausgang") {
-        const rows = await db.select().from(invoices).where(eq(invoices.status, "finalisiert")).orderBy(desc(invoices.rechnungsdatum));
+        const [rows, gutschriften] = await Promise.all([
+          db.select().from(invoices).where(eq(invoices.status, "finalisiert")).orderBy(desc(invoices.rechnungsdatum)),
+          ladeGutschriftSummen(),
+        ]);
         return rows
-          .map((r) => ({ id: r.id, nummer: r.nummer!, bezeichner: r.kundeName, datum: r.rechnungsdatum, offen: Number(r.brutto) - Number(r.bezahltBetrag) }))
+          .map((r) => ({ id: r.id, nummer: r.nummer!, bezeichner: r.kundeName, datum: r.rechnungsdatum, offen: offenerRechnungsbetrag(r, gutschriften) }))
           .filter((r) => r.offen > 0.004);
       }
       const rows = await db.select().from(incomingInvoices).where(isNull(incomingInvoices.bezahltAm)).orderBy(desc(incomingInvoices.rechnungsdatum));
@@ -643,7 +698,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Manuell zuordnen (von der Transaktion aus). */
-  zuordnen: rechtQuery("abrechnung")
+  zuordnen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ transaktionId: z.number(), typ: z.enum(["ausgang", "eingang"]), zielId: z.number() }))
     .mutation(async ({ input }) => {
       await zuordneIntern(input.transaktionId, input.typ, input.zielId);
@@ -651,12 +706,12 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Zuordnung wieder loesen — Zahlung wird zurueckgebucht. */
-  zuordnungLoesen: rechtQuery("abrechnung")
+  zuordnungLoesen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ transaktionId: z.number() }))
     .mutation(({ input }) => zuordnungLoesenIntern(input.transaktionId)),
 
   /** Ignorieren / wieder reaktivieren. */
-  setStatus: rechtQuery("abrechnung")
+  setStatus: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ transaktionId: z.number(), status: z.enum(["offen", "ignoriert"]) }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -668,7 +723,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Einzelne Transaktion loeschen (nur offen/ignoriert — Fehl-Importe). */
-  loeschen: rechtQuery("abrechnung")
+  loeschen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ transaktionId: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -680,7 +735,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Ganze Import-Charge loeschen (nur wenn nichts davon zugeordnet ist). */
-  importLoeschen: rechtQuery("abrechnung")
+  importLoeschen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ importId: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -696,7 +751,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Import-Historie je Konto. */
-  importe: rechtQuery("abrechnung")
+  importe: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ bankAccountId: z.number() }))
     .query(async ({ input }) => {
       return getDb()
@@ -708,13 +763,14 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Fuer die Rechnungsseite: passende offene Transaktionen (alle Konten). */
-  offeneFuerRechnung: rechtQuery("abrechnung")
+  offeneFuerRechnung: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ invoiceId: z.number() }))
     .query(async ({ input }) => {
       const db = getDb();
       const r = await db.query.invoices.findFirst({ where: eq(invoices.id, input.invoiceId) });
       if (!r) throw new Error("Rechnung nicht gefunden.");
-      const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+      const gutschriften = await ladeGutschriftSummen();
+      const offen = offenerRechnungsbetrag(r, gutschriften);
       const rows = await db
         .select({ t: bankTransaktionen, kontoBezeichnung: bankAccounts.bezeichnung })
         .from(bankTransaktionen)
@@ -740,7 +796,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Einzelne Transaktion per ID (fuer den Zuordnungs-Dialog). */
-  einzelTx: rechtQuery("abrechnung")
+  einzelTx: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ transaktionId: z.number() }))
     .query(async ({ input }) => {
       const t = await getDb().query.bankTransaktionen.findFirst({
@@ -751,7 +807,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Kontoauszug als PDF (base64, Browser-Download). */
-  kontoauszugPdf: rechtQuery("abrechnung")
+  kontoauszugPdf: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(
       z.object({
         bankAccountId: z.number(),
@@ -769,7 +825,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Zugeordnete Transaktionen einer Rechnung (fuer Rechnungsdetail). */
-  fuerRechnung: rechtQuery("abrechnung")
+  fuerRechnung: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ invoiceId: z.number() }))
     .query(async ({ input }) => {
       const db = getDb();
@@ -782,7 +838,7 @@ export const bankTransaktionenRouter = createRouter({
     }),
 
   /** Duplikat-Pruefung: Gruppen gleicher Buchungen (Datum+Betrag, Name aehnlich). */
-  duplikate: rechtQuery("abrechnung").query(async () => {
+  duplikate: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async () => {
     const db = getDb();
     const alle = await db
       .select()
@@ -820,7 +876,7 @@ export const bankTransaktionenRouter = createRouter({
   }),
 
   /** Duplikate loeschen — nur nicht zugeordnete Eintraege (GoBD-sicher). */
-  duplikateLoeschen: rechtQuery("abrechnung")
+  duplikateLoeschen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ ids: z.array(z.number()).min(1).max(200) }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -842,6 +898,53 @@ export const bankTransaktionenRouter = createRouter({
     }),
 });
 
+/** Buchung kategorisieren (UI + Agent-API teilen sich das). */
+export async function zuordneKategorieIntern(transaktionId: number, kategorieId: number, notiz: string | null): Promise<void> {
+  const db = getDb();
+  const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, transaktionId) });
+  if (!t) throw new Error("Transaktion nicht gefunden.");
+  const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, kategorieId) });
+  if (!kat) throw new Error("Kategorie nicht gefunden.");
+  await db
+    .update(bankTransaktionen)
+    .set({ kategorieId, ...(notiz ? { bemerkung: notiz } : {}) })
+    .where(eq(bankTransaktionen.id, transaktionId));
+}
+
+/** Regel-Engine anwenden: unkategorisierte Buchungen per Muster zuordnen. */
+export async function wendeBankRegelnAn(): Promise<{ geprueft: number; zugeordnet: number; treffer: { id: number; kategorieId: number }[] }> {
+  const db = getDb();
+  const { bankRegeln } = await import("@db/schema");
+  const regeln = await db
+    .select()
+    .from(bankRegeln)
+    .where(eq(bankRegeln.aktiv, true))
+    .orderBy(asc(bankRegeln.prio));
+  const offene = await db
+    .select()
+    .from(bankTransaktionen)
+    .where(isNull(bankTransaktionen.kategorieId));
+
+  const treffer: { id: number; kategorieId: number }[] = [];
+  for (const t of offene) {
+    for (const r of regeln) {
+      const text = (r.feld === "zweck" ? t.zweck : t.name) ?? "";
+      let passt = false;
+      try {
+        passt = new RegExp(r.pattern, "i").test(text);
+      } catch {
+        passt = text.toLowerCase().includes(r.pattern.toLowerCase());
+      }
+      if (passt) {
+        await db.update(bankTransaktionen).set({ kategorieId: r.kategorieId }).where(eq(bankTransaktionen.id, t.id));
+        treffer.push({ id: t.id, kategorieId: r.kategorieId });
+        break; // erste Regel (niedrigste prio) gewinnt
+      }
+    }
+  }
+  return { geprueft: offene.length, zugeordnet: treffer.length, treffer };
+}
+
 /** Kern-Zuordnung mit Vorzeichen- und Statuspruefung. */
 export async function zuordneIntern(transaktionId: number, typ: "ausgang" | "eingang", zielId: number): Promise<void> {
   const db = getDb();
@@ -857,7 +960,7 @@ export async function zuordneIntern(transaktionId: number, typ: "ausgang" | "ein
       .where(eq(bankTransaktionen.id, t.id));
   } else {
     if (Number(t.betrag) >= 0) throw new Error("Nur Ausgaenge koennen Eingangsrechnungen zugeordnet werden.");
-    await bucheAufEingangsrechnung(zielId, t.datum);
+    await bucheAufEingangsrechnung(zielId, t.datum, Math.abs(Number(t.betrag)));
     await db
       .update(bankTransaktionen)
       .set({ status: "zugeordnet", invoiceId: null, incomingInvoiceId: zielId, zugeordneterBetrag: Math.abs(Number(t.betrag)).toFixed(2), zugeordnetAm: new Date() })

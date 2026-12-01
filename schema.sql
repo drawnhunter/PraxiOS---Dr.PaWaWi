@@ -46,6 +46,14 @@ CREATE TABLE `company_settings` (
   `jitsi_app_secret` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `typo_korrektur` tinyint(1) NOT NULL DEFAULT '1',
   `undo_sende_sekunden` int NOT NULL DEFAULT '0',
+  `notfall_ordner_aktiv` tinyint(1) NOT NULL DEFAULT '1',
+  `notfall_stunden` int NOT NULL DEFAULT '24',
+  `papierkorb_tage` int NOT NULL DEFAULT '14',
+  `libretranslate_url` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `beleg_blockliste` text COLLATE utf8mb4_unicode_ci,
+  `standard_konto_id` bigint unsigned DEFAULT NULL,
+  `steuerberater_email` varchar(320) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `bank_konto` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `rechnungs_prefix` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'R',
   `qes_token_enc` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `qes_signer_email` varchar(320) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
@@ -362,6 +370,7 @@ CREATE TABLE `products` (
   `ust_satz` int NOT NULL DEFAULT '19',
   `aktiv` tinyint(1) NOT NULL DEFAULT '1',
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,
   UNIQUE KEY `id` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci AUTO_INCREMENT=2030001;
@@ -732,6 +741,12 @@ CREATE TABLE `incoming_invoices` (
   `ust` decimal(12,2) NOT NULL,
   `brutto` decimal(12,2) NOT NULL,
   `waehrung` varchar(10) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'EUR',
+  `typ` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'rechnung',
+  `betrag_bank` decimal(12,2) DEFAULT NULL,
+  `bezahlt_betrag` decimal(12,2) NOT NULL DEFAULT '0.00',
+  `freigabe` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'neu',
+  `freigegeben_am` timestamp NULL DEFAULT NULL,
+  `freigegeben_von` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `konto` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `gegenkonto` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `bezahlt_am` date DEFAULT NULL,
@@ -741,9 +756,35 @@ CREATE TABLE `incoming_invoices` (
   `kategorie_id` bigint unsigned DEFAULT NULL,
   `beleg_base64` text COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `beleg_mime` varchar(60) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `ocr_text` mediumtext COLLATE utf8mb4_unicode_ci,
+  `ocr_status` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `incoming_eindeutig` (`lieferant_name`,`nummer`)
+  UNIQUE KEY `incoming_eindeutig` (`lieferant_name`,`nummer`,`typ`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `beleg_klaerungen` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `incoming_invoice_id` bigint unsigned NOT NULL,
+  `frage` text COLLATE utf8mb4_unicode_ci NOT NULL,
+  `antwort` text COLLATE utf8mb4_unicode_ci,
+  `status` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'offen',
+  `frage_von` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `antwort_von` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `beleg_klaerungen_beleg_fk` FOREIGN KEY (`incoming_invoice_id`) REFERENCES `incoming_invoices` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE `kanzlei_log` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `user_id` bigint unsigned DEFAULT NULL,
+  `benutzername` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `pfad` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `erstellt_am` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `kanzlei_log_user_fk` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 DROP TABLE IF EXISTS `lager_bewegungen`;
@@ -810,6 +851,7 @@ DROP TABLE IF EXISTS `kategorien`;
 CREATE TABLE `kategorien` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `name` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `typ` varchar(10) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ausgabe',
   `konto` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `ust_satz` int NOT NULL DEFAULT '19',
   `sortierung` int NOT NULL DEFAULT '0',
@@ -828,6 +870,7 @@ CREATE TABLE `email_konten` (
   `passwort_enc` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
   `ordner` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'INBOX',
   `ordner_liste` text COLLATE utf8mb4_unicode_ci,
+  `uidvaliditaet` text COLLATE utf8mb4_unicode_ci,
   `smtp_host` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `smtp_port` int DEFAULT NULL,
   `smtp_benutzer` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
@@ -835,6 +878,8 @@ CREATE TABLE `email_konten` (
   `smtp_absender` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `signatur_neu` text COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `signatur_antwort` text COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `signatur_aktiv` tinyint(1) NOT NULL DEFAULT '1',
+  `signatur_position` varchar(10) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'unten',
   `abwesenheit_aktiv` tinyint(1) NOT NULL DEFAULT '0',
   `abwesenheit_von` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `abwesenheit_bis` varchar(10) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
@@ -865,7 +910,10 @@ CREATE TABLE `mail_mails` (
   `anhaenge` text COLLATE utf8mb4_unicode_ci,
   `gelesen` tinyint(1) NOT NULL DEFAULT '0',
   `markiert` tinyint(1) NOT NULL DEFAULT '0',
-  `markiert` tinyint(1) NOT NULL DEFAULT '0',
+  `geloescht_am` datetime DEFAULT NULL,
+  `uebersetzung_deutsch` mediumtext COLLATE utf8mb4_unicode_ci,
+  `uebersetzung_am` datetime DEFAULT NULL,
+  `ablage_fehler` text COLLATE utf8mb4_unicode_ci,
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `mail_eindeutig` (`konto_id`,`ordner`,`uid`),
@@ -901,6 +949,8 @@ CREATE TABLE `mail_entwuerfe` (
   `versand_versuch_am` datetime DEFAULT NULL,
   `versand_fehler` text COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `geplantes_senden_am` datetime DEFAULT NULL,
+  `versand_versuche` int NOT NULL DEFAULT '0',
+  `geloescht_am` datetime DEFAULT NULL,
   `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`)
@@ -939,6 +989,30 @@ CREATE TABLE `kontakte` (
   `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
   UNIQUE KEY `kontakte_email_uniq` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ReWaWi-Termine (Namespace kalenderTermine): einfache Kalender-Termine,
+-- Quelle u. a. Mail-iCal-Karten. Getrennt von den Praxiswochen-Terminen.
+DROP TABLE IF EXISTS `termine`;
+CREATE TABLE `termine` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `datum` date NOT NULL,
+  `start_zeit` varchar(5) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `end_zeit` varchar(5) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `titel` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `beschreibung` text COLLATE utf8mb4_unicode_ci,
+  `farbe` varchar(12) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `quelle` varchar(40) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'manuell',
+  `mail_id` bigint unsigned DEFAULT NULL,
+  `kunden_id` bigint unsigned DEFAULT NULL,
+  `erinnere_am` datetime DEFAULT NULL,
+  `serie` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `serie_id` varchar(36) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `erstellt_von` varchar(40) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'mensch',
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `termine_datum` (`datum`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 DROP TABLE IF EXISTS `post_eingang`;
@@ -1126,6 +1200,18 @@ CREATE TABLE `bank_importe` (
   CONSTRAINT `bank_importe_konto_fk` FOREIGN KEY (`bank_account_id`) REFERENCES `bank_accounts` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE `bank_regeln` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `kategorie_id` bigint unsigned NOT NULL,
+  `pattern` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
+  `feld` enum('name','zweck') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'name',
+  `prio` int NOT NULL DEFAULT '10',
+  `aktiv` tinyint(1) NOT NULL DEFAULT '1',
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `bank_regeln_kategorie_fk` FOREIGN KEY (`kategorie_id`) REFERENCES `kategorien` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE `bank_transaktionen` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `bank_account_id` bigint unsigned NOT NULL,
@@ -1138,6 +1224,7 @@ CREATE TABLE `bank_transaktionen` (
   `saldo_nach` decimal(14,2) DEFAULT NULL,
   `hash` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL,
   `quell_id` varchar(40) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `kategorie_id` bigint unsigned DEFAULT NULL,
   `status` enum('offen','zugeordnet','ignoriert') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'offen',
   `invoice_id` bigint unsigned DEFAULT NULL,
   `incoming_invoice_id` bigint unsigned DEFAULT NULL,
@@ -1148,6 +1235,7 @@ CREATE TABLE `bank_transaktionen` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `bank_tx_hash_uniq` (`bank_account_id`,`hash`),
   KEY `bank_tx_quell_idx` (`quell_id`),
+  KEY `bank_tx_kategorie_idx` (`kategorie_id`),
   KEY `bank_tx_konto_datum` (`bank_account_id`,`datum`),
   KEY `bank_tx_status` (`status`),
   CONSTRAINT `bank_tx_konto_fk` FOREIGN KEY (`bank_account_id`) REFERENCES `bank_accounts` (`id`) ON DELETE CASCADE,

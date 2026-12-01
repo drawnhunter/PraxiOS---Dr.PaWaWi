@@ -1,3 +1,4 @@
+import { datumBerlin } from "./datum";
 // ISO-8601-Kalenderwochen-Logik (reine Datumsrechnung, ohne Bibliothek).
 
 // Liefert das Datum (als „JJJJ-MM-TT“) eines Wochentags in einer ISO-KW.
@@ -12,7 +13,7 @@ export function kwZuDatum(jahr: number, kw: number, wochentag: number): string {
   // Ziel-Datum
   const ziel = new Date(montagKw1);
   ziel.setUTCDate(montagKw1.getUTCDate() + (kw - 1) * 7 + (wochentag - 1));
-  return ziel.toISOString().slice(0, 10);
+  return datumBerlin(ziel);
 }
 
 // ISO-Kalenderwoche + zugehöriges Jahr eines Datums („JJJJ-MM-TT“).

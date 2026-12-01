@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import type { HttpBindings } from "@hono/node-server";
@@ -207,7 +208,7 @@ app.get("/api/ics/:token.ics", async (c) => {
   von.setDate(von.getDate() - 14);
   const bis = new Date(heute);
   bis.setDate(bis.getDate() + 84);
-  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const fmt = (d: Date) => datumBerlin(d);
 
   const { planEntries, therapyPlans, customers, users } = await import("@db/schema");
   const { and, asc, gte, lte, eq: eq2 } = await import("drizzle-orm");
@@ -312,6 +313,18 @@ if (env.isProduction) {
       // Sende-Queue (Undo-Send + Senden-Später): fällige Ausgang-Entwürfe versenden
       const { starteEntwurfQueue } = await import("./lib/entwurfQueue");
       starteEntwurfQueue();
+      // Papierkorb (ReWaWi v1.21.7): Aufbewahrungsfrist überwachen (Boot + 6 h)
+      const { startePapierkorbPurge } = await import("./lib/papierkorb");
+      startePapierkorbPurge();
+      // Notfall-Löschordner-Bereinigung (30 min): überfällige Einträge endgültig löschen
+      setInterval(async () => {
+        try {
+          const { notfallBereinigen } = await import("./imapDienst");
+          await notfallBereinigen();
+        } catch (e) {
+          console.error("[notfall] Bereinigung fehlgeschlagen:", e instanceof Error ? e.message : e);
+        }
+      }, 30 * 60_000);
     } catch (e) {
       console.error("[imap] Dienst-Start fehlgeschlagen:", e);
     }

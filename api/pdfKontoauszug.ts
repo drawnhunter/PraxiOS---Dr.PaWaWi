@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./lib/datum";
 // ── Kontoauszug-/Transaktionsuebersicht als PDF (Banking v1.3) ─────────────
 import PDFDocument from "pdfkit";
 import { FONT_REGULAR, FONT_BOLD } from "./pdf";
@@ -216,7 +217,7 @@ export async function erstelleKontoauszugPdf(
     firmaName: firma?.name ?? "",
     von,
     bis,
-    erstelltAm: new Date().toISOString().slice(0, 10),
+    erstelltAm: heuteBerlin(),
     zeilen,
     summeEin,
     summeAus,

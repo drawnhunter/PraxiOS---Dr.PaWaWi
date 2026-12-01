@@ -57,3 +57,23 @@ export async function ladeRechnungsPrefix(): Promise<string> {
 export function formatCreditNoteNumber(n: number): string {
   return `ST/${String(n).padStart(4, "0")}`;
 }
+
+/** Summe finalisierter Gutschriften je Ausgangsrechnung (EUR). */
+export async function ladeGutschriftSummen(): Promise<Map<number, number>> {
+  const { creditNotes } = await import("@db/schema");
+  const rows = await getDb()
+    .select({ invoiceId: creditNotes.invoiceId, brutto: creditNotes.brutto })
+    .from(creditNotes)
+    .where(eq(creditNotes.status, "finalisiert"));
+  const karte = new Map<number, number>();
+  for (const g of rows) karte.set(g.invoiceId, (karte.get(g.invoiceId) ?? 0) + Number(g.brutto));
+  return karte;
+}
+
+/** Offener Rest nach Zahlungen UND finalisierten Teilgutschriften. */
+export function offenerRechnungsbetrag(
+  rechnung: { id: number; brutto: string | number; bezahltBetrag: string | number },
+  gutschriften: ReadonlyMap<number, number>,
+): number {
+  return Math.max(0, Number(rechnung.brutto) - Number(rechnung.bezahltBetrag) - (gutschriften.get(rechnung.id) ?? 0));
+}

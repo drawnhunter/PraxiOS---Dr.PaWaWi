@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { KonfliktDialog } from "@/components/KonfliktDialog";
 import { trpc } from "@/providers/trpc";
 import { useSortierung } from "@/lib/sortierung";
 import { geld, parseGeldInput } from "@/lib/format";
@@ -68,6 +69,8 @@ export default function Products() {
   const [suche, setSuche] = useState("");
   const [dialogOffen, setDialogOffen] = useState(false);
   const [form, setForm] = useState<FormState>(leeresFormular);
+  const versionRef = useRef<string | null>(null);
+  const [konflikt, setKonflikt] = useState<string | null>(null);
 
   const utils = trpc.useUtils();
   const sort = useSortierung<NonNullable<typeof liste.data>[number]>("name");
@@ -79,9 +82,13 @@ export default function Products() {
     },
   });
   const aktualisieren = trpc.products.update.useMutation({
-    onSuccess: () => {
+    onSuccess: (res) => {
+      if (res?.updatedAt) versionRef.current = String(res.updatedAt);
       utils.products.list.invalidate();
       setDialogOffen(false);
+    },
+    onError: (e) => {
+      if (e.message.startsWith("KONFLIKT:")) setKonflikt(e.message);
     },
   });
   const setAktiv = trpc.products.setAktiv.useMutation({
@@ -89,6 +96,7 @@ export default function Products() {
   });
 
   const oeffneBearbeiten = (p: NonNullable<typeof liste.data>[number]) => {
+    versionRef.current = p.updatedAt ? String(p.updatedAt) : null;
     setForm({
       id: p.id,
       name: p.name,
@@ -115,7 +123,7 @@ export default function Products() {
     setDialogOffen(true);
   };
 
-  const absenden = () => {
+  const absenden = (erzwingen = false) => {
     const daten = {
       name: form.name,
       beschreibung: form.beschreibung || null,
@@ -133,7 +141,7 @@ export default function Products() {
       ustSatz: form.ustSatz,
     };
     if (form.id) {
-      aktualisieren.mutate({ id: form.id, data: daten });
+      aktualisieren.mutate({ id: form.id, data: daten, version: erzwingen ? undefined : (versionRef.current ?? undefined) });
     } else {
       speichern.mutate(daten);
     }
@@ -418,12 +426,25 @@ export default function Products() {
             <Button variant="outline" onClick={() => setDialogOffen(false)}>
               Abbrechen
             </Button>
-            <Button onClick={absenden} disabled={!form.name || !form.preisNetto}>
+            <Button onClick={() => absenden()} disabled={!form.name || !form.preisNetto}>
               Speichern
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <KonfliktDialog
+        fehler={konflikt}
+        onAbbrechen={() => setKonflikt(null)}
+        onNeuLaden={() => {
+          setKonflikt(null);
+          setDialogOffen(false);
+          utils.products.list.invalidate();
+        }}
+        onErzwingen={() => {
+          setKonflikt(null);
+          absenden(true);
+        }}
+      />
     </div>
   );
 }

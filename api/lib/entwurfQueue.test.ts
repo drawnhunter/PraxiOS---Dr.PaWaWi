@@ -66,6 +66,9 @@ describe("Entwurf-Queue (Undo/Später)", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(db.select).toHaveBeenCalled();
     expect(db.query.mailEntwuerfe.findFirst).toHaveBeenCalled();
-    expect(db.delete).toHaveBeenCalled();
+    // Neues Verhalten (ReWaWi v1.21.7): erfolgreicher Versand setzt status=gesendet
+    // (Soft-Delete/Papierkorb) statt den Entwurf hart zu löschen
+    expect(db.update).toHaveBeenCalled();
+    expect(db.delete).not.toHaveBeenCalled();
   });
 });

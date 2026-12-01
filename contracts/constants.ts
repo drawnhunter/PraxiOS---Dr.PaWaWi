@@ -81,6 +81,8 @@ export const RECHTE = {
   anamnese: "Anamnesebögen",
   austausch: "Austausch",
   abrechnung: "Abrechnung",
+  kanzlei: "Kanzlei",
+  steuerberater: "Steuerberater",
   lager: "Lager",
 } as const;
 export type Recht = keyof typeof RECHTE;
@@ -94,5 +96,13 @@ export const STANDARD_GRUPPEN: { name: string; rechte: Recht[] }[] = [
   {
     name: "Kaufm. Personal",
     rechte: ["akte", "dokumente", "kalender", "anamnese", "abrechnung", "lager"],
+  },
+  {
+    name: "Kanzlei",
+    rechte: ["kanzlei"],
+  },
+  {
+    name: "Steuerberater",
+    rechte: ["steuerberater"],
   },
 ];

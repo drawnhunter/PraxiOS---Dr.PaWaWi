@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 import { z } from "zod";
 import { createRouter, rechtQuery } from "./middleware";
 import { getDb } from "./queries/connection";
@@ -75,7 +76,7 @@ export const offerRouter = createRouter({
       const heute = new Date();
       const gueltig = new Date(heute);
       gueltig.setDate(gueltig.getDate() + 30);
-      const fmt = (d: Date) => d.toISOString().slice(0, 10);
+      const fmt = (d: Date) => datumBerlin(d);
 
       const [{ id }] = await db
         .insert(offers)
@@ -242,7 +243,7 @@ export const offerRouter = createRouter({
       const zielTage = kunde?.zahlungszielTage ?? settings?.standardZahlungsziel ?? 14;
       const faellig = new Date(heute);
       faellig.setDate(faellig.getDate() + zielTage);
-      const fmt = (d: Date) => d.toISOString().slice(0, 10);
+      const fmt = (d: Date) => datumBerlin(d);
 
       const rechnungId = await db.transaction(async (tx) => {
         const [{ id: rid }] = await tx

@@ -4,6 +4,7 @@ import {
   adminQuery,
   authedQuery,
   createRouter,
+  istKanzleiOderSteuerberater,
 } from "./middleware";
 import { getDb } from "./queries/connection";
 import { verschluesseln } from "./lib/secrets";
@@ -70,24 +71,55 @@ const settingsInput = z.object({
   smtpPasswort: z.string().max(200).optional(),
   erinnerungAktiv: z.boolean().optional(),
   erinnerungTageVorher: z.number().int().min(1).max(7).optional(),
+  // Mail-Papierkorb / Notfall-Löschordner / Übersetzung (ReWaWi-Sync)
+  papierkorbTage: z.number().int().min(1).max(365).optional(),
+  notfallOrdnerAktiv: z.boolean().optional(),
+  notfallStunden: z.number().int().min(1).max(168).optional(),
+  belegBlockliste: z.string().max(4000).nullable().optional(),
+  libretranslateUrl: z.string().max(255).nullable().optional(),
+  standardKontoId: z.number().int().nullable().optional(),
+  steuerberaterEmail: z.string().email().max(320).nullable().optional(),
+  bankKonto: z.string().max(10).nullable().optional(),
 });
 
+export function settingsFuerRolle(
+  row: typeof companySettings.$inferSelect,
+  externeBuchhaltung: boolean,
+) {
+  // age_secret verlässt den Server nie; Bilder und verschlüsselte Tokens nur als Flag.
+  const {
+    ageSecret: _geheim,
+    smtpPasswortEnc: _smtp,
+    signaturBild: _sig,
+    qesTokenEnc: _qes,
+    kalenderToken: _kalender,
+    icsToken: _ics,
+    supportSchluessel: _support,
+    jitsiAppSecret: _jitsi,
+    ...oeffentlich
+  } = row;
+  return {
+    ...oeffentlich,
+    // Für interne Verwaltung bleibt das bisherige Bearbeitungsmodell erhalten.
+    // Externe Buchhaltung sieht niemals loginfreie Feed-/Hub-/JWT-Zugänge.
+    kalenderToken: externeBuchhaltung ? null : row.kalenderToken,
+    icsToken: externeBuchhaltung ? null : row.icsToken,
+    supportSchluessel: externeBuchhaltung ? null : row.supportSchluessel,
+    jitsiAppSecret: externeBuchhaltung ? null : row.jitsiAppSecret,
+    ageSecretVorhanden: !!row.ageSecret,
+    smtpPasswortGesetzt: !!row.smtpPasswortEnc,
+    qesTokenGesetzt: !!row.qesTokenEnc,
+    signaturVorhanden: !!row.signaturBild,
+  };
+}
+
 export const settingsRouter = createRouter({
-  get: authedQuery.query(async () => {
+  get: authedQuery.query(async ({ ctx }) => {
     const row = await getDb().query.companySettings.findFirst({
       where: eq(companySettings.id, 1),
     });
     if (!row) return null;
-    // age_secret verlässt den Server nie (geheimer Schlüssel für den Austausch);
-    // das Unterschriftsbild ist zu groß für den Routine-GET (nur Flag + eigenes Query)
-    const { ageSecret: _geheim, smtpPasswortEnc: _smtp, signaturBild: _sig, qesTokenEnc: _qes, ...oeffentlich } = row;
-    return {
-      ...oeffentlich,
-      ageSecretVorhanden: !!row.ageSecret,
-      smtpPasswortGesetzt: !!row.smtpPasswortEnc,
-      qesTokenGesetzt: !!row.qesTokenEnc,
-      signaturVorhanden: !!row.signaturBild,
-    };
+    return settingsFuerRolle(row, await istKanzleiOderSteuerberater(ctx));
   }),
 
   // Unterschriftsbild (base64-Data-URL) für Rezepte/Atteste — nur Verwaltung

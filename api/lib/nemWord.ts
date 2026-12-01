@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./datum";
 // ── NEM-Word-Import: .docx (Tabelle oder Freitext) → strukturierte Positionen ─
 // Unterstützt zwei Formate:
 //  1) Einheitliche Vorlage (Tabelle: Produkt | Menge | Einzelpreis | Summe)
@@ -194,7 +195,7 @@ export async function legeLieferscheinAusNemAn(
     .insert(deliveryNotes)
     .values({
       customerId: kunde.id,
-      datum: new Date().toISOString().slice(0, 10),
+      datum: heuteBerlin(),
       pdfNotiz: [dok.phase, dok.name ? `NEM: ${dok.name}` : ""].filter(Boolean).join(" · ") || null,
       bemerkung: `Import aus Word: ${dateiname}`,
       kundeName: kunde.name,

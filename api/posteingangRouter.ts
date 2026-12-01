@@ -1,3 +1,4 @@
+import { heuteBerlin } from "./lib/datum";
 // ── Post Manager: Posteingang (gescannte Belege & Dokumente) ───────────────
 import { z } from "zod";
 import { and, desc, eq, isNotNull, isNull, like, or } from "drizzle-orm";
@@ -266,7 +267,7 @@ export const posteingangRouter = createRouter({
   /** Zahlungsziele: offene Eingangsrechnungen + Wiedervorlagen + ungebuchte Posts. */
   zahlungsziele: rechtQuery("abrechnung").query(async () => {
     const db = getDb();
-    const heute = new Date().toISOString().slice(0, 10);
+    const heute = heuteBerlin();
 
     const offeneRechnungen = await db
       .select({

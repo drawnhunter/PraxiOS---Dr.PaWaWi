@@ -29,6 +29,53 @@ export async function vergibSynonym(tabelle: "customers" | "suppliers", id: numb
   return synonym;
 }
 
+export function pseudonymFuerKunde(kunde: { id: number; synonym: string | null }): string {
+  return kunde.synonym ?? `P-${String(kunde.id).padStart(4, "0")}`;
+}
+
+export function pseudonymFuerKundeId(
+  kunden: { id: number; synonym: string | null }[],
+  customerId: number,
+): string {
+  const kunde = kunden.find((k) => k.id === customerId);
+  return kunde ? pseudonymFuerKunde(kunde) : `P-${String(customerId).padStart(4, "0")}`;
+}
+
+/** Ersetzt Klarnamen auch innerhalb von Banktexten, ohne reguläre Ausdrücke
+ *  aus den Stammdaten ungefiltert zu übernehmen. */
+export function maskiereKundentext(
+  text: string,
+  kunden: { id: number; name: string; synonym: string | null }[],
+): string {
+  let aus = text;
+  const namen = [...kunden]
+    .filter((k) => k.name.trim().length >= 3)
+    .sort((a, b) => b.name.length - a.name.length);
+  for (const kunde of namen) {
+    const name = kunde.name.trim();
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    aus = aus.replace(new RegExp(escaped, "gi"), pseudonymFuerKunde(kunde));
+  }
+  return aus;
+}
+
+export function maskiereKundenSnapshot<T extends {
+  kundeName: string;
+  kundeZusatz: string | null;
+  kundeStrasse: string;
+  kundePlz: string;
+  kundeOrt: string;
+}>(datensatz: T, pseudonym: string): T {
+  return {
+    ...datensatz,
+    kundeName: pseudonym,
+    kundeZusatz: null,
+    kundeStrasse: "",
+    kundePlz: "",
+    kundeOrt: "",
+  };
+}
+
 export interface SynonymKarte {
   aktiv: boolean;
   kunden: Map<number, string>;

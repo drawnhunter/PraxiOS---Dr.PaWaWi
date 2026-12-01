@@ -1,3 +1,4 @@
+import { datumBerlin, heuteBerlin } from "./lib/datum";
 // ── Agent-API (Kimi Claw) ──────────────────────────────────────────────────
 // REST-Endpunkte für externe Agenten unter /api/agent/* — Bearer-Token-Auth
 // (sha256 in agent_tokens), Autonomie-Stufe aus company_settings:
@@ -17,7 +18,7 @@ import {
 } from "@db/schema";
 import { naechstePatientenNr } from "./lib/patientenNr";
 import { APP_VERSION } from "./lib/version";
-import { computeTotals, centToDecimal } from "./queries/invoicing";
+import { computeTotals, centToDecimal, ladeGutschriftSummen, offenerRechnungsbetrag } from "./queries/invoicing";
 import { besterTreffer } from "@contracts/fuzzy";
 import { findeArtikelNachName } from "@contracts/artikel";
 import { repariereText } from "./lib/textFix";
@@ -142,7 +143,7 @@ export async function webhookFeuern(ereignis: string, payload: unknown): Promise
   } catch { /* Webhooks dürfen nie blockieren */ }
 }
 
-const heute = () => new Date().toISOString().slice(0, 10);
+const heute = () => heuteBerlin();
 
 // ── Lesen ──────────────────────────────────────────────────────────────────
 app.get("/status", async (c) => {
@@ -151,17 +152,20 @@ app.get("/status", async (c) => {
 
 app.get("/offene-rechnungen", async (c) => {
   const db = getDb();
-  const rows = await db.select().from(invoices).where(eq(invoices.status, "finalisiert"));
+  const [rows, gutschriften] = await Promise.all([
+    db.select().from(invoices).where(eq(invoices.status, "finalisiert")),
+    ladeGutschriftSummen(),
+  ]);
   const h = heute();
   const offene = rows
-    .filter((r) => Number(r.brutto) - Number(r.bezahltBetrag) > 0.004)
+    .filter((r) => offenerRechnungsbetrag(r, gutschriften) > 0.004)
     .map((r) => ({
       id: r.id,
       nummer: r.nummer,
       kunde: r.kundeName,
       kundenId: r.customerId,
       brutto: Number(r.brutto),
-      offen: Number(r.brutto) - Number(r.bezahltBetrag),
+      offen: offenerRechnungsbetrag(r, gutschriften),
       rechnungsdatum: r.rechnungsdatum,
       faelligkeitsdatum: r.faelligkeitsdatum,
       ueberfaellig: r.faelligkeitsdatum < h,
@@ -186,7 +190,7 @@ app.get("/entwuerfe", async (c) => {
 
 app.get("/kunden-ohne-rechnung", async (c) => {
   const tage = Math.max(7, Math.min(365, Number(c.req.query("tage") ?? "30")));
-  const schwelle = new Date(Date.now() - tage * 86400000).toISOString().slice(0, 10);
+  const schwelle = datumBerlin(new Date(Date.now() - tage * 86400000));
   const db = getDb();
   const [alle, finale] = await Promise.all([
     db.select().from(customers),
@@ -207,9 +211,12 @@ app.get("/kunden-ohne-rechnung", async (c) => {
 app.get("/mahnungen", async (c) => {
   const db = getDb();
   const h = heute();
-  const alle = await db.select().from(invoices).where(eq(invoices.status, "finalisiert"));
-  const alleMahnungen = await db.select().from(reminders);
-  const offene = alle.filter((r) => Number(r.brutto) - Number(r.bezahltBetrag) > 0.004 && r.faelligkeitsdatum < h);
+  const [alle, alleMahnungen, gutschriften] = await Promise.all([
+    db.select().from(invoices).where(eq(invoices.status, "finalisiert")),
+    db.select().from(reminders),
+    ladeGutschriftSummen(),
+  ]);
+  const offene = alle.filter((r) => offenerRechnungsbetrag(r, gutschriften) > 0.004 && r.faelligkeitsdatum < h);
   return c.json({
     anzahl: offene.length,
     faellig: offene.map((r) => {
@@ -218,7 +225,7 @@ app.get("/mahnungen", async (c) => {
       return {
         rechnungId: r.id, nummer: r.nummer, kunde: r.kundeName,
         faelligkeitsdatum: r.faelligkeitsdatum,
-        offen: Number(r.brutto) - Number(r.bezahltBetrag),
+        offen: offenerRechnungsbetrag(r, gutschriften),
         stufenBisher: stufen.length, naechsteStufe: Math.min(3, hoechste + 1),
       };
     }),
@@ -228,7 +235,7 @@ app.get("/mahnungen", async (c) => {
 // ── Bank: Buchungen, Abgleich, Kontostand ──────────────────────────────────
 app.get("/bankbuchungen", async (c) => {
   const tage = Math.max(1, Math.min(365, Number(c.req.query("tage") ?? "30")));
-  const seit = new Date(Date.now() - tage * 86400000).toISOString().slice(0, 10);
+  const seit = datumBerlin(new Date(Date.now() - tage * 86400000));
   const { bankTransaktionen, bankAccounts } = await import("@db/schema");
   const { gte, asc } = await import("drizzle-orm");
   const rows = await getDb()
@@ -466,7 +473,8 @@ app.post("/mahnung", async (c) => {
   const r = await db.query.invoices.findFirst({ where: eq(invoices.id, rechnungId) });
   if (!r) return c.json({ fehler: "Rechnung nicht gefunden." }, 404);
   if (r.status !== "finalisiert") return c.json({ fehler: "Mahnungen gibt es nur zu finalisierten Rechnungen." }, 409);
-  const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+  const gutschriften = await ladeGutschriftSummen();
+  const offen = offenerRechnungsbetrag(r, gutschriften);
   if (offen <= 0) return c.json({ fehler: "Die Rechnung ist bereits bezahlt." }, 409);
 
   const frist = new Date();
@@ -477,7 +485,7 @@ app.post("/mahnung", async (c) => {
       invoiceId: r.id,
       stufe,
       datum: heute(),
-      zahlungsfrist: body.zahlungsfrist ? String(body.zahlungsfrist) : frist.toISOString().slice(0, 10),
+      zahlungsfrist: body.zahlungsfrist ? String(body.zahlungsfrist) : datumBerlin(frist),
       offenBetrag: offen.toFixed(2),
       bemerkung: "Per Agent-API (Kimi Claw) angelegt",
     })
@@ -612,7 +620,7 @@ const rechnungEntwurfHandler = async (c: Context) => {
   const zielTage = kunde.zahlungszielTage ?? settings?.standardZahlungsziel ?? 14;
   const heuteD = new Date();
   const faellig = new Date(heuteD.getTime() + zielTage * 86400000);
-  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const fmt = (d: Date) => datumBerlin(d);
   const standardBank = await db.query.bankAccounts.findFirst({ where: (b, { eq: e }) => e(b.istStandard, true) });
 
   const totals = computeTotals(positionen);
@@ -1581,10 +1589,13 @@ app.get("/uebersicht/heute", async (c) => {
 
   const aufgabenOffen = await db.select().from(agentAufgaben).where(eq(agentAufgaben.erledigt, false));
 
-  const finale = await db.select().from(invoices).where(eq(invoices.status, "finalisiert"));
+  const [finale, gutschriften] = await Promise.all([
+    db.select().from(invoices).where(eq(invoices.status, "finalisiert")),
+    ladeGutschriftSummen(),
+  ]);
   const ueberfaellig = finale
-    .filter((r) => Number(r.brutto) - Number(r.bezahltBetrag) > 0.004 && r.faelligkeitsdatum < h)
-    .map((r) => ({ rechnungId: r.id, nummer: r.nummer, kundenId: r.customerId, offen: Number(r.brutto) - Number(r.bezahltBetrag), faelligkeitsdatum: r.faelligkeitsdatum }));
+    .filter((r) => offenerRechnungsbetrag(r, gutschriften) > 0.004 && r.faelligkeitsdatum < h)
+    .map((r) => ({ rechnungId: r.id, nummer: r.nummer, kundenId: r.customerId, offen: offenerRechnungsbetrag(r, gutschriften), faelligkeitsdatum: r.faelligkeitsdatum }));
 
   const patienten = new Map<number, Kunde>();
   for (const k of await db.select().from(customers)) patienten.set(k.id, k);
@@ -1610,9 +1621,12 @@ app.get("/zahlungsziele", async (c) => {
   const h = heute();
   const eintraege: { art: string; datum: string; betrag: number; referenz: string; ueberfaellig: boolean }[] = [];
 
-  const finale = await db.select().from(invoices).where(eq(invoices.status, "finalisiert"));
+  const [finale, gutschriften] = await Promise.all([
+    db.select().from(invoices).where(eq(invoices.status, "finalisiert")),
+    ladeGutschriftSummen(),
+  ]);
   for (const r of finale) {
-    const offen = Number(r.brutto) - Number(r.bezahltBetrag);
+    const offen = offenerRechnungsbetrag(r, gutschriften);
     if (offen > 0.004 && r.faelligkeitsdatum >= von && r.faelligkeitsdatum <= bis) {
       eintraege.push({ art: "ausgangsrechnung", datum: r.faelligkeitsdatum, betrag: offen, referenz: r.nummer ?? `#${r.id}`, ueberfaellig: r.faelligkeitsdatum < h });
     }
@@ -1672,17 +1686,20 @@ app.get("/kunde/nach-email/:email", async (c) => {
 
 app.get("/kunde/:id/rechnungen", async (c) => {
   const id = Number(c.req.param("id"));
-  const rows = await getDb().query.invoices.findMany({
-    where: eq(invoices.customerId, id),
-    orderBy: [desc(invoices.rechnungsdatum)],
-  });
+  const [rows, gutschriften] = await Promise.all([
+    getDb().query.invoices.findMany({
+      where: eq(invoices.customerId, id),
+      orderBy: [desc(invoices.rechnungsdatum)],
+    }),
+    ladeGutschriftSummen(),
+  ]);
   return c.json({
     kundenId: id,
     anzahl: rows.length,
     rechnungen: rows.map((r) => ({
       id: r.id, nummer: r.nummer, status: r.status, datum: r.rechnungsdatum,
       brutto: Number(r.brutto), bezahlt: Number(r.bezahltBetrag),
-      offen: Number(r.brutto) - Number(r.bezahltBetrag),
+      offen: offenerRechnungsbetrag(r, gutschriften),
     })),
   });
 });
@@ -2337,11 +2354,13 @@ app.post("/mail/:id/verschieben", async (c) => {
   const m = await db.query.mailMails.findFirst({ where: eq(mailMails.id, id) });
   if (!m) return c.json({ ok: false, fehler: "Mail nicht gefunden." }, 404);
   const { verschiebeMail } = await import("./imapDienst");
-  const r = await verschiebeMail(m.kontoId, m.ordner, m.uid, ziel);
+  const r = await verschiebeMail(m.kontoId, m.ordner, m.uid, ziel, m.messageId);
   if (!r.ok) return c.json({ ok: false, fehler: r.fehler }, 502);
-  await db.update(mailMails).set({ ordner: ziel }).where(eq(mailMails.id, id));
+  const { verschiebeMailLokal } = await import("./lib/mailVerschieben");
+  const lokal = await verschiebeMailLokal(m, ziel, { uid: r.uid ?? null });
+  if (!lokal.ok) return c.json({ ok: false, fehler: lokal.fehler }, 500);
   await audit("mail_verschoben", { id, von: m.ordner, nach: ziel });
-  return c.json({ ok: true, id, ordner: ziel });
+  return c.json({ ok: true, id, ordner: ziel, synchronisationNoetig: lokal.synchronisationNoetig ?? false });
 });
 
 /** Versand-Log: was ging (automatisch) raus — mail_log der letzten 200 Sendungen. */
@@ -2805,7 +2824,7 @@ app.post("/rechnung-aus-plan", async (c) => {
   const zielTage = patient.zahlungszielTage ?? settings?.standardZahlungsziel ?? 14;
   const heuteD = new Date();
   const faellig = new Date(heuteD.getTime() + zielTage * 86400000);
-  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  const fmt = (d: Date) => datumBerlin(d);
   const standardBank = await db.query.bankAccounts.findFirst({ where: (b, { eq: e }) => e(b.istStandard, true) });
   const { computeTotals, centToDecimal } = await import("./queries/invoicing");
   const totals = computeTotals(positionen);
@@ -3153,6 +3172,1357 @@ async function einstellungenSetzen(c: Context) {
 }
 app.put("/einstellungen", einstellungenSetzen);
 app.put("/firma", einstellungenSetzen);
+
+// ══════════════════════════════════════════════════════════════════════════
+// ── Banking & Belege (ReWaWi-Sync v1.22.6): Kategorien + Regel-Engine, ─────
+// ── Eingangsbelege, Bank-Import/Status/Split, Berichte/Steuer/Kanzlei, ─────
+// ── Zahlungen & Stammdaten. Aliase per Doppel-Registrierung (kein Redirect, ─
+// ── siehe Fix 1.23.2). ReWaWi-Termine/Nachweis sind bewusst NICHT dabei. ───
+// ══════════════════════════════════════════════════════════════════════════
+
+// ── Kategorien (Kontierung) anlegen/ändern/löschen ─────────────────────────
+app.get("/kategorien", async (c) => {
+  const { kategorien } = await import("@db/schema");
+  const rows = await getDb().select().from(kategorien);
+  return c.json({
+    anzahl: rows.length,
+    kategorien: rows.map((k) => ({ id: k.id, name: k.name, konto: k.konto, ustSatz: k.ustSatz, typ: k.typ })),
+  });
+});
+
+const kategorieAnlegenHandler = async (c: Context) => {
+  const body = await bodyLesen(c);
+  const name = repariereText(String(body.name ?? "").trim()) ?? "";
+  if (!name) return c.json({ ok: false, fehler: "name fehlt." }, 400);
+  const { kategorien } = await import("@db/schema");
+  const db = getDb();
+  const maxSort = (await db.query.kategorien.findFirst({ orderBy: (k, { desc: d }) => d(k.sortierung) }))?.sortierung ?? 0;
+  const [{ id }] = await db
+    .insert(kategorien)
+    .values({
+      name,
+      konto: body.konto ? String(body.konto) : null,
+      ustSatz: [19, 7, 0].includes(Number(body.ustSatz)) ? Number(body.ustSatz) : 19,
+      typ: body.typ === "einnahme" ? "einnahme" : "ausgabe",
+      sortierung: maxSort + 1,
+    })
+    .$returningId();
+  await audit("kategorie_angelegt", { id, name });
+  return c.json({ ok: true, id, name });
+};
+// Doppel-Registrierung: plural (kanonisch) + ReWaWi-Alias (singular)
+app.post("/kategorien", kategorieAnlegenHandler);
+app.post("/kategorie", kategorieAnlegenHandler);
+
+const kategorieAendernHandler = async (c: Context) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const { kategorien } = await import("@db/schema");
+  const db = getDb();
+  const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, id) });
+  if (!kat) return c.json({ ok: false, fehler: "Kategorie nicht gefunden." }, 404);
+  const patch: Record<string, unknown> = {};
+  if (body.name !== undefined) patch.name = repariereText(String(body.name).trim()) ?? "";
+  if (body.konto !== undefined) patch.konto = body.konto === null || body.konto === "" ? null : String(body.konto);
+  if (body.ustSatz !== undefined) patch.ustSatz = Number(body.ustSatz);
+  if (body.typ !== undefined) patch.typ = body.typ === "einnahme" ? "einnahme" : "ausgabe";
+  if (Object.keys(patch).length === 0) return c.json({ ok: false, fehler: "Nichts zu ändern (name/konto/ustSatz/typ)." }, 400);
+  await db.update(kategorien).set(patch).where(eq(kategorien.id, id));
+  await audit("kategorie_geaendert", { id, ...patch });
+  return c.json({ ok: true, id });
+};
+app.patch("/kategorien/:id", kategorieAendernHandler);
+app.patch("/kategorie/:id", kategorieAendernHandler);
+
+const kategorieLoeschenHandler = async (c: Context) => {
+  const id = Number(c.req.param("id"));
+  const { kategorien, bankTransaktionen } = await import("@db/schema");
+  const db = getDb();
+  const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, id) });
+  if (!kat) return c.json({ ok: false, fehler: "Kategorie nicht gefunden." }, 404);
+  const genutzt = await db.query.bankTransaktionen.findFirst({
+    where: eq(bankTransaktionen.kategorieId, id),
+    columns: { id: true },
+  });
+  if (genutzt) return c.json({ ok: false, fehler: "Kategorie ist Bankbuchungen zugeordnet — erst umkategorisieren." }, 409);
+  await db.delete(kategorien).where(eq(kategorien.id, id));
+  await audit("kategorie_geloescht", { id, name: kat.name });
+  return c.json({ ok: true, geloescht: id });
+};
+app.delete("/kategorien/:id", kategorieLoeschenHandler);
+app.delete("/kategorie/:id", kategorieLoeschenHandler);
+
+// ── Buchung kategorisieren (einzeln + Massen) ──────────────────────────────
+app.post("/bankbuchung/:id/kategorie", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const kategorieId = Number(body.kategorieId);
+  if (!kategorieId) return c.json({ ok: false, fehler: "kategorieId fehlt." }, 400);
+  const { bankTransaktionen, kategorien } = await import("@db/schema");
+  const db = getDb();
+  const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, id) });
+  if (!t) return c.json({ ok: false, fehler: "Buchung nicht gefunden." }, 404);
+  const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, kategorieId) });
+  if (!kat) return c.json({ ok: false, fehler: "Kategorie nicht gefunden." }, 404);
+  await db
+    .update(bankTransaktionen)
+    .set({
+      kategorieId,
+      ...(body.notiz ? { bemerkung: repariereText(String(body.notiz).slice(0, 500)) } : {}),
+    })
+    .where(eq(bankTransaktionen.id, id));
+  await audit("buchung_kategorisiert", { id, kategorieId, kategorie: kat.name });
+  return c.json({ ok: true, id, kategorie: kat.name });
+});
+
+app.post("/bankbuchungen/kategorisieren", async (c) => {
+  const body = await bodyLesen(c);
+  const zuordnungen = Array.isArray(body.zuordnungen) ? body.zuordnungen : [];
+  if (zuordnungen.length === 0) return c.json({ ok: false, fehler: "zuordnungen fehlt: [{bankbuchungId, kategorieId, notiz?}]" }, 400);
+  const { zuordneKategorieIntern } = await import("./bankTransaktionenRouter");
+  let ok = 0;
+  const fehler: string[] = [];
+  for (const z of zuordnungen as Record<string, unknown>[]) {
+    try {
+      await zuordneKategorieIntern(Number(z.bankbuchungId), Number(z.kategorieId), z.notiz ? String(z.notiz) : null);
+      ok++;
+    } catch (e) {
+      fehler.push(`#${String(z.bankbuchungId)}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  await audit("buchungen_kategorisiert", { ok, fehler: fehler.length });
+  return c.json({ ok: true, kategorisiert: ok, fehler });
+});
+
+// ── Regel-Engine: Muster → Kategorie ───────────────────────────────────────
+app.get("/kategorie-regeln", async (c) => {
+  const { bankRegeln, kategorien } = await import("@db/schema");
+  const rows = await getDb()
+    .select({ r: bankRegeln, kategorieName: kategorien.name })
+    .from(bankRegeln)
+    .leftJoin(kategorien, eq(bankRegeln.kategorieId, kategorien.id))
+    .orderBy(asc(bankRegeln.prio));
+  return c.json({ regeln: rows.map((r) => ({ ...r.r, kategorieName: r.kategorieName })) });
+});
+
+const kategorieRegelAnlegenHandler = async (c: Context) => {
+  const body = await bodyLesen(c);
+  const kategorieId = Number(body.kategorieId);
+  const pattern = String(body.pattern ?? "").trim();
+  if (!kategorieId || !pattern) return c.json({ ok: false, fehler: "kategorieId + pattern nötig (pattern: Text oder A|B|C)." }, 400);
+  const { bankRegeln, kategorien } = await import("@db/schema");
+  const db = getDb();
+  const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, kategorieId) });
+  if (!kat) return c.json({ ok: false, fehler: "Kategorie nicht gefunden." }, 404);
+  const [{ id }] = await db
+    .insert(bankRegeln)
+    .values({
+      kategorieId,
+      pattern,
+      feld: body.feld === "zweck" ? "zweck" : "name",
+      prio: Math.max(1, Math.min(999, Number(body.prio ?? 10))),
+    })
+    .$returningId();
+  await audit("kategorie_regel_angelegt", { id, kategorieId, pattern });
+  return c.json({ ok: true, id });
+};
+app.post("/kategorie-regeln", kategorieRegelAnlegenHandler);
+app.post("/kategorie-regel", kategorieRegelAnlegenHandler);
+
+const kategorieRegelLoeschenHandler = async (c: Context) => {
+  const id = Number(c.req.param("id"));
+  const { bankRegeln } = await import("@db/schema");
+  await getDb().delete(bankRegeln).where(eq(bankRegeln.id, id));
+  await audit("kategorie_regel_geloescht", { id });
+  return c.json({ ok: true, geloescht: id });
+};
+app.delete("/kategorie-regeln/:id", kategorieRegelLoeschenHandler);
+app.delete("/kategorie-regel/:id", kategorieRegelLoeschenHandler);
+
+app.post("/bankbuchungen/auto-kategorisieren", async (c) => {
+  const { wendeBankRegelnAn } = await import("./bankTransaktionenRouter");
+  const ergebnis = await wendeBankRegelnAn();
+  await audit("auto_kategorisieren", ergebnis);
+  return c.json({ ok: true, ...ergebnis });
+});
+
+// ── Belegkette: Eingangsbelege anlegen/lesen, mit Bank-Verknüpfung ─────────
+const belegeListeHandler = async (c: Context) => {
+  const { incomingInvoices, kategorien } = await import("@db/schema");
+  const { and, desc, isNull, like, or, sql } = await import("drizzle-orm");
+  const { ladeSynonymKarte, agentLieferant } = await import("./lib/pseudonym");
+  const karte = await ladeSynonymKarte();
+  // q durchsucht Lieferant, Nummer UND den persistenten OCR-Text (v1.20.2)
+  const q = c.req.query("q")?.trim();
+  // v1.21.13 (#95): Restlisten-Filter — ohneBetrag (brutto 0/leer) und unkontiert
+  const ohneBetrag = c.req.query("ohneBetrag") === "1";
+  const unkontiert = c.req.query("unkontiert") === "1";
+  const bedingungen = [];
+  if (q) {
+    bedingungen.push(or(
+      like(incomingInvoices.lieferantName, `%${q}%`),
+      like(incomingInvoices.nummer, `%${q}%`),
+      like(incomingInvoices.ocrText, `%${q}%`),
+    ));
+  }
+  if (ohneBetrag) bedingungen.push(or(isNull(incomingInvoices.brutto), sql`${incomingInvoices.brutto} = 0`));
+  if (unkontiert) bedingungen.push(or(isNull(incomingInvoices.konto), eq(incomingInvoices.konto, "")));
+  const filter = bedingungen.length > 0 ? and(...bedingungen) : undefined;
+  const rows = await getDb()
+    .select({ e: incomingInvoices, kategorieName: kategorien.name })
+    .from(incomingInvoices)
+    .leftJoin(kategorien, eq(incomingInvoices.kategorieId, kategorien.id))
+    .where(filter)
+    .orderBy(desc(incomingInvoices.createdAt))
+    .limit(200);
+  return c.json({
+    anzahl: rows.length,
+    belege: rows.map((r) => ({
+      id: r.e.id, lieferant: agentLieferant(karte, r.e.lieferantName), nummer: r.e.nummer,
+      rechnungsdatum: r.e.rechnungsdatum, netto: Number(r.e.netto),
+      ust: Number(r.e.ust), brutto: Number(r.e.brutto),
+      konto: r.e.konto, kategorieId: r.e.kategorieId, kategorieName: r.kategorieName,
+      bezahltAm: r.e.bezahltAm,
+      // v1.21.4 (Bus #177): Teilzahlungsstand + offener Rest
+      bezahltBetrag: Number(r.e.bezahltBetrag),
+      offen: Math.max(0, Math.round((Number(r.e.brutto) - Number(r.e.bezahltBetrag)) * 100) / 100),
+      hatDatei: Boolean(r.e.belegBase64),
+    })),
+  });
+};
+app.get("/belege", belegeListeHandler);
+app.get("/eingangsrechnungen", belegeListeHandler);
+
+const belegAnlegenHandler = async (c: Context) => {
+  const body = await bodyLesen(c);
+  const lieferant = repariereText(String(body.lieferant ?? "").trim()) ?? "";
+  const datum = String(body.datum ?? "");
+  if (!lieferant) return c.json({ ok: false, fehler: "lieferant fehlt." }, 400);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(datum)) return c.json({ ok: false, fehler: "datum im Format JJJJ-MM-TT nötig." }, 400);
+
+  const brutto = Number(body.brutto);
+  if (!Number.isFinite(brutto) || brutto === 0) return c.json({ ok: false, fehler: "brutto (Zahl, negativ wird intern als Ausgabe behandelt — hier positiv) fehlt." }, 400);
+  const ustSatz = Number(body.ustSatz ?? 19);
+  const netto = body.netto !== undefined ? Number(body.netto) : Math.round((brutto / (1 + ustSatz / 100)) * 100) / 100;
+  const ust = Math.round((brutto - netto) * 100) / 100;
+  // v1.19: Typ (Gutschrift) + Fremdwährung
+  const typ = body.typ === "gutschrift" ? "gutschrift" : "rechnung";
+  const waehrung = body.waehrung ? String(body.waehrung).toUpperCase().slice(0, 3) : "EUR";
+  const betragBank = body.betragBank !== undefined && Number.isFinite(Number(body.betragBank)) ? Number(body.betragBank).toFixed(2) : null;
+
+  const db = getDb();
+  const { incomingInvoices, kategorien } = await import("@db/schema");
+
+  // Konto: explizit > Kategorie > Standard-Aufwandskonto
+  let konto = body.konto ? String(body.konto) : null;
+  let kategorieId: number | null = null;
+  if (body.kategorieId) {
+    const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, Number(body.kategorieId)) });
+    if (!kat) return c.json({ ok: false, fehler: "Kategorie nicht gefunden." }, 404);
+    kategorieId = kat.id;
+    if (!konto && kat.konto) konto = kat.konto;
+  }
+  if (!konto) {
+    const s = await db.query.companySettings.findFirst({ where: eq(companySettings.id, 1) });
+    konto = s?.aufwandskontoDefault ?? (s?.datevKontenrahmen === "SKR04" ? "6305" : "4900");
+  }
+
+  const nummer = String(body.nummer ?? `BELEG-${datum.replaceAll("-", "")}-${Math.random().toString(36).slice(2, 8)}`);
+  // Duplikat-Schutz der Unique-Kombination (lieferant_name + nummer) als
+  // saubere 409 statt DB-Fehler (Helfer aus lib/einrechnung, dort produktiv).
+  const { duplikatEingangsrechnung } = await import("./lib/einrechnung");
+  const dup = await duplikatEingangsrechnung(lieferant, nummer);
+  if (dup) {
+    return c.json({ ok: false, fehler: `„${nummer}“ von ${lieferant} existiert bereits (Beleg #${dup.id}).` }, 409);
+  }
+  const [{ id }] = await db
+    .insert(incomingInvoices)
+    .values({
+      lieferantName: lieferant,
+      lieferantKennung: body.lieferantKennung ? String(body.lieferantKennung) : null,
+      nummer,
+      rechnungsdatum: datum,
+      faelligkeitsdatum: body.faelligkeitsdatum ? String(body.faelligkeitsdatum) : null,
+      netto: netto.toFixed(2),
+      ust: ust.toFixed(2),
+      brutto: brutto.toFixed(2),
+      typ,
+      waehrung,
+      betragBank,
+      konto,
+      gegenkonto: null,
+      kategorieId,
+      belegBase64: body.belegBase64 ? String(body.belegBase64) : null,
+      belegMime: body.belegMime ? String(body.belegMime) : null,
+      bemerkung: body.bemerkung ? repariereText(String(body.bemerkung)) : "Per Agent-API angelegt",
+    })
+    .$returningId();
+
+  // Optional: direkt mit Bankbuchung verknüpfen (Beleg = bezahlt markiert)
+  let verknuepft: number | null = null;
+  if (body.bankbuchungId) {
+    const { zuordneIntern } = await import("./bankTransaktionenRouter");
+    try {
+      await zuordneIntern(Number(body.bankbuchungId), "eingang", id);
+      verknuepft = Number(body.bankbuchungId);
+    } catch (e) {
+      await audit("beleg_angelegt_verknuepfung_fehlgeschlagen", { id, bankbuchungId: body.bankbuchungId, fehler: e instanceof Error ? e.message : String(e) });
+      return c.json({ ok: true, id, nummer, verknuepft: null, hinweis: `Beleg angelegt, Bank-Verknüpfung fehlgeschlagen: ${e instanceof Error ? e.message : String(e)}` });
+    }
+  }
+
+  await audit("beleg_angelegt", { id, lieferant, brutto, kategorieId, verknuepft });
+  return c.json({ ok: true, id, nummer, lieferant, brutto: brutto.toFixed(2), konto, kategorieId, verknuepft });
+};
+app.post("/beleg", belegAnlegenHandler);
+app.post("/eingangsrechnung", belegAnlegenHandler);
+
+app.get("/beleg/:id/datei", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { incomingInvoices } = await import("@db/schema");
+  const e = await getDb().query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!e) return c.json({ ok: false, fehler: "Beleg nicht gefunden." }, 404);
+  if (!e.belegBase64) return c.json({ ok: false, fehler: "Kein Beleg-Dokument hinterlegt." }, 404);
+  return c.json({ ok: true, mime: e.belegMime ?? "application/octet-stream", base64: e.belegBase64 });
+});
+
+/** Persistenter OCR-Text eines Belegs (gespeichert oder on-demand extrahiert + abgelegt). */
+app.get("/beleg/:id/text", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { incomingInvoices } = await import("@db/schema");
+  const db = getDb();
+  const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Eingangsrechnung nicht gefunden." }, 404);
+  if (r.ocrText) return c.json({ ok: true, id, text: r.ocrText, quelle: "gespeichert" });
+  if (!r.belegBase64 || !r.belegMime) return c.json({ ok: false, fehler: "Kein Beleg-Dateiinhalt vorhanden." }, 404);
+  const { extrahiereAnhangText } = await import("./lib/anhangText");
+  // v1.22.4 (#215): harte Laufzeitgrenze — defekte/riesige PDFs dürfen den
+  // Request nicht endlos hängen lassen; sauberer 408 statt Client-Timeout
+  const ergebnis = await Promise.race([
+    extrahiereAnhangText(Buffer.from(r.belegBase64, "base64"), r.belegMime),
+    new Promise<never>((_, reject) => {
+      const fehler = new Error("Textextraktion dauert länger als 25 s — die PDF ist defekt oder zu groß. Bitte Datei prüfen (Seitenzahl/Scanqualität).");
+      setTimeout(() => reject(fehler), 25_000);
+    }),
+  ]).catch((e: unknown) => ({ ok: false as const, methode: "timeout", fehler: e instanceof Error ? e.message : String(e) }));
+  if (!ergebnis.ok || !ergebnis.text) {
+    return c.json({ ok: false, fehler: ergebnis.fehler ?? "Kein Text lesbar.", methode: ergebnis.methode, scanHinweis: true }, ergebnis.methode === "timeout" ? 408 : 422);
+  }
+  await db
+    .update(incomingInvoices)
+    .set({ ocrText: ergebnis.text.slice(0, 2_000_000), ocrStatus: ergebnis.methode === "pdftotext" ? "text" : "ocr" })
+    .where(eq(incomingInvoices.id, id));
+  return c.json({ ok: true, id, text: ergebnis.text, methode: ergebnis.methode, quelle: "on-demand+gespeichert", scanHinweis: ergebnis.text.trim().length < 150 });
+});
+
+/** OCR + strukturierte Extraktion aus einer Datei (Beleg-Vorentwurf). */
+app.post("/beleg/extrahieren", async (c) => {
+  const body = await bodyLesen(c);
+  const base64 = String(body.base64 ?? "");
+  const mime = String(body.mime ?? "application/pdf");
+  if (!base64) return c.json({ ok: false, fehler: "base64 fehlt." }, 400);
+  try {
+    const { extrahiereAnhangText } = await import("./lib/anhangText");
+    const { extrahiereBelegFelder } = await import("./lib/belegExtraktion");
+    const text = await extrahiereAnhangText(Buffer.from(base64, "base64"), mime);
+    if (!text.ok || !text.text) {
+      return c.json({ ok: false, fehler: text.fehler ?? "Kein Text lesbar.", methode: text.methode, scanHinweis: true }, 422);
+    }
+    const felder = extrahiereBelegFelder(text.text);
+    return c.json({
+      ok: true,
+      methode: text.methode,
+      felder,
+      textVorschau: text.text.slice(0, 500),
+      scanHinweis: text.text.trim().length < 150,
+    });
+  } catch (e) {
+    // Nie 500: bei jedem Fehler sauber 422 mit Diagnose (z. B. defekte Datei, fehlende OCR-Tools)
+    return c.json({
+      ok: false,
+      fehler: `Extraktion fehlgeschlagen: ${e instanceof Error ? e.message.slice(0, 300) : String(e)}`,
+      scanHinweis: true,
+    }, 422);
+  }
+});
+
+// ── Beleg: Datei nachträglich hochladen ────────────────────────────────────
+app.post("/beleg/:id/upload", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const { incomingInvoices } = await import("@db/schema");
+  const db = getDb();
+  const e = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!e) return c.json({ ok: false, fehler: "Beleg nicht gefunden." }, 404);
+  if (!body.belegBase64) return c.json({ ok: false, fehler: "belegBase64 fehlt." }, 400);
+  await db
+    .update(incomingInvoices)
+    .set({
+      belegBase64: String(body.belegBase64),
+      belegMime: body.belegMime ? String(body.belegMime) : "application/pdf",
+    })
+    .where(eq(incomingInvoices.id, id));
+  await audit("beleg_upload", { id });
+  return c.json({ ok: true, id, mime: body.belegMime ?? "application/pdf" });
+});
+
+/**
+ * Teilzahlung auf einen Eingangsbeleg buchen (Bus #177) — analog /rechnung/:id/zahlung.
+ * betrag optional (Default: voller Rest). bezahltAm wird gesetzt, sobald der
+ * bezahlte Betrag das Brutto erreicht, und bei Teilzahlung wieder entfernt.
+ * Korrektur eines falsch gesetzten Stands: PATCH /beleg/:id.
+ */
+app.post("/beleg/:id/zahlung", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c).catch(() => ({} as Record<string, unknown>));
+  const db = getDb();
+  const { incomingInvoices } = await import("@db/schema");
+  const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Beleg nicht gefunden." }, 404);
+  const brutto = Number(r.brutto);
+  // Legacy-Sicherung: bezahltAm ohne bezahltBetrag (vor v1.21.4) = voll bezahlt
+  const bisher = Math.max(Number(r.bezahltBetrag ?? 0), r.bezahltAm ? brutto : 0);
+  const offen = Math.round((brutto - bisher) * 100) / 100;
+  if (offen <= 0.004) {
+    return c.json({ ok: false, fehler: `Beleg ${r.nummer} ist bereits vollständig bezahlt — Korrektur per PATCH /beleg/${id} (bezahltBetrag/bezahltAm).` }, 409);
+  }
+  const betrag = body.betrag !== undefined ? Number(body.betrag) : offen;
+  if (!Number.isFinite(betrag) || betrag <= 0) {
+    return c.json({ ok: false, fehler: "betrag (positive Zahl) fehlt oder ungültig." }, 400);
+  }
+  const datum = body.datum && /^\d{4}-\d{2}-\d{2}$/.test(String(body.datum)) ? String(body.datum) : heute();
+  const verbucht = Math.min(betrag, offen);
+  const neu = Math.round((bisher + verbucht) * 100) / 100;
+  const voll = neu + 0.004 >= brutto;
+  await db
+    .update(incomingInvoices)
+    .set({ bezahltBetrag: neu.toFixed(2), bezahltAm: voll ? datum : null })
+    .where(eq(incomingInvoices.id, id));
+  await audit("beleg_zahlung", { id, betrag: verbucht, datum, voll });
+  return c.json({
+    ok: true, id, zugebucht: verbucht, bezahltBetrag: neu,
+    offen: Math.max(0, Math.round((brutto - neu) * 100) / 100),
+    bezahltAm: voll ? datum : null,
+  });
+});
+
+/**
+ * Zahlungsstand eines Eingangsbelegs korrigieren (Bus #177): bezahltBetrag und/oder
+ * bezahltAm explizit setzen — für Fälle wie „als bezahlt markiert, aber nur Teil
+ * überwiesen". Konsistenz-Regel: erreicht bezahltBetrag das Brutto, wird bezahltAm
+ * gesetzt (Default heute); liegt er darunter, wird bezahltAm entfernt.
+ * Nebenbei korrigierbar: bemerkung, kategorieId, konto, gegenkonto, faelligkeitsdatum.
+ */
+app.patch("/beleg/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c).catch(() => ({} as Record<string, unknown>));
+  const db = getDb();
+  const { incomingInvoices } = await import("@db/schema");
+  const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Beleg nicht gefunden." }, 404);
+
+  // v1.21.13: Leer-Body sofort ablehnen — die Konsistenzlogik unten darf NIE
+  // allein durch einen bereits bezahlten Bestand ein Update auslösen (ok:true ohne Änderung)
+  const FELDER = ["bezahltBetrag", "bezahltAm", "bemerkung", "kategorieId", "konto", "gegenkonto",
+    "faelligkeitsdatum", "brutto", "netto", "ust", "lieferantName", "lieferant_name", "nummer"];
+  if (!FELDER.some((f) => body[f] !== undefined)) {
+    return c.json({ ok: false, fehler: `Keine änderbaren Felder übergeben. Erlaubt: ${FELDER.join(", ")}` }, 400);
+  }
+
+  // GoBD-Guard (#95): Beträge/Lieferant/Nummer nur solange der Beleg weder
+  // freigegeben noch als bezahlt markiert ist — danach nur noch per Gegenbeleg
+  const mengenAenderung = ["brutto", "netto", "ust", "lieferantName", "lieferant_name", "nummer"]
+    .some((f) => body[f] !== undefined);
+  if (mengenAenderung) {
+    if (r.freigabe === "freigegeben") {
+      return c.json({ ok: false, fehler: `Beleg ${r.nummer} ist freigegeben — Beträge/Lieferant/Nummer sind GoBD-gesperrt. Korrektur per Gegenbeleg (POST /beleg mit typ: "gutschrift").` }, 409);
+    }
+    if (r.bezahltAm) {
+      return c.json({ ok: false, fehler: `Beleg ${r.nummer} ist als bezahlt markiert — erst Zahlungsstand korrigieren (bezahltBetrag/bezahltAm), danach Beträge ändern ODER Gegenbeleg.` }, 409);
+    }
+  }
+
+  const set: Record<string, unknown> = {};
+  const brutto = Number(r.brutto);
+  let neuBetrag = Math.max(Number(r.bezahltBetrag ?? 0), r.bezahltAm ? brutto : 0);
+
+  if (body.bezahltBetrag !== undefined) {
+    const b = Number(body.bezahltBetrag);
+    if (!Number.isFinite(b) || b < 0 || b > brutto + 0.004) {
+      return c.json({ ok: false, fehler: `bezahltBetrag muss zwischen 0 und brutto (${brutto.toFixed(2)}) liegen.` }, 400);
+    }
+    neuBetrag = Math.round(b * 100) / 100;
+    set.bezahltBetrag = neuBetrag.toFixed(2);
+  }
+  if (body.bezahltAm !== undefined) {
+    if (body.bezahltAm === null || body.bezahltAm === "") {
+      set.bezahltAm = null;
+      // explizites Zurücksetzen ohne Betragsangabe = komplett unbezahlt
+      if (body.bezahltBetrag === undefined) { neuBetrag = 0; set.bezahltBetrag = "0.00"; }
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(String(body.bezahltAm))) {
+      set.bezahltAm = String(body.bezahltAm);
+      // nur Datum ohne Betragsangabe = voll bezahlt (wie das bisherige „als bezahlt markieren")
+      if (body.bezahltBetrag === undefined) { neuBetrag = brutto; set.bezahltBetrag = brutto.toFixed(2); }
+    } else {
+      return c.json({ ok: false, fehler: "bezahltAm im Format JJJJ-MM-TT oder null." }, 400);
+    }
+  }
+  // Konsistenz zwischen Betrag und Datum erzwingen
+  const voll = neuBetrag + 0.004 >= brutto;
+  if (!voll && set.bezahltAm) {
+    return c.json({ ok: false, fehler: `Widerspruch: bezahltAm gesetzt, aber bezahltBetrag (${neuBetrag.toFixed(2)}) < brutto (${brutto.toFixed(2)}). Teilzahlung trägt kein bezahltAm.` }, 400);
+  }
+  if (voll && set.bezahltAm === undefined) {
+    set.bezahltAm = r.bezahltAm ?? heute();
+  }
+  if (!voll && set.bezahltAm === undefined && r.bezahltAm) {
+    set.bezahltAm = null; // Teilzahlung → bisheriges „bezahlt am" aufheben
+  }
+
+  for (const feld of ["bemerkung", "konto", "gegenkonto"] as const) {
+    if (body[feld] !== undefined) set[feld] = body[feld] === null ? null : String(body[feld]).slice(0, feld === "bemerkung" ? 60000 : 10);
+  }
+  if (body.kategorieId !== undefined) {
+    if (body.kategorieId === null) set.kategorieId = null;
+    else {
+      const { kategorien } = await import("@db/schema");
+      const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, Number(body.kategorieId)) });
+      if (!kat) return c.json({ ok: false, fehler: "Kategorie nicht gefunden." }, 404);
+      set.kategorieId = kat.id;
+    }
+  }
+  if (body.faelligkeitsdatum !== undefined) {
+    if (body.faelligkeitsdatum === null) set.faelligkeitsdatum = null;
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(String(body.faelligkeitsdatum))) set.faelligkeitsdatum = String(body.faelligkeitsdatum);
+    else return c.json({ ok: false, fehler: "faelligkeitsdatum im Format JJJJ-MM-TT oder null." }, 400);
+  }
+
+  // ── #95: Beträge (brutto/netto/ust) mit Konsistenzregeln ──
+  const hatBrutto = body.brutto !== undefined;
+  const hatNetto = body.netto !== undefined;
+  const hatUst = body.ust !== undefined;
+  if (hatBrutto || hatNetto || hatUst) {
+    const b = hatBrutto ? Number(body.brutto) : brutto;
+    const n0 = hatNetto ? Number(body.netto) : null;
+    const u0 = hatUst ? Number(body.ust) : null;
+    if (!Number.isFinite(b) || b < 0 || (n0 !== null && !Number.isFinite(n0)) || (u0 !== null && !Number.isFinite(u0))) {
+      return c.json({ ok: false, fehler: "brutto/netto/ust müssen Zahlen sein (brutto ≥ 0)." }, 400);
+    }
+    let netto: number, ust: number;
+    if (n0 !== null && u0 !== null) {
+      netto = n0; ust = u0;
+      if (Math.abs(netto + ust - b) > 0.02) {
+        return c.json({ ok: false, fehler: `Konsistenz: netto (${netto.toFixed(2)}) + ust (${ust.toFixed(2)}) muss brutto (${b.toFixed(2)}) ergeben (Differenz ${Math.abs(netto + ust - b).toFixed(2)}).` }, 400);
+      }
+    } else if (n0 !== null) {
+      netto = n0; ust = Math.round((b - netto) * 100) / 100;
+      if (ust < 0) return c.json({ ok: false, fehler: "netto darf nicht größer als brutto sein." }, 400);
+    } else if (u0 !== null) {
+      ust = u0; netto = Math.round((b - ust) * 100) / 100;
+      if (netto < 0) return c.json({ ok: false, fehler: "ust darf nicht größer als brutto sein." }, 400);
+    } else {
+      // nur brutto: Netto über den bisherigen Steuersatz des Belegs (Default 19 %)
+      const satz = Number(r.netto) > 0 ? Number(r.ust) / Number(r.netto) : 0.19;
+      netto = Math.round((b / (1 + satz)) * 100) / 100;
+      ust = Math.round((b - netto) * 100) / 100;
+    }
+    set.brutto = b.toFixed(2);
+    set.netto = netto.toFixed(2);
+    set.ust = ust.toFixed(2);
+  }
+
+  // ── #95: Lieferant + Nummer (Duplikat-Schutz der Unique-Kombination) ──
+  const neuerLieferant = body.lieferantName !== undefined ? repariereText(String(body.lieferantName).trim())
+    : body.lieferant_name !== undefined ? repariereText(String(body.lieferant_name).trim()) : null;
+  if (neuerLieferant !== null && !neuerLieferant) {
+    return c.json({ ok: false, fehler: "lieferantName darf nicht leer sein." }, 400);
+  }
+  if (neuerLieferant) set.lieferantName = neuerLieferant;
+  if (body.nummer !== undefined) {
+    const nr = String(body.nummer).trim();
+    if (!nr) return c.json({ ok: false, fehler: "nummer darf nicht leer sein." }, 400);
+    const dup = await db.query.incomingInvoices.findFirst({
+      where: and(eq(incomingInvoices.lieferantName, neuerLieferant ?? r.lieferantName), eq(incomingInvoices.nummer, nr)),
+    });
+    if (dup && dup.id !== id) {
+      return c.json({ ok: false, fehler: `Kombination Lieferant + Nummer existiert bereits (Beleg #${dup.id}).` }, 409);
+    }
+    set.nummer = nr;
+  }
+
+  if (Object.keys(set).length === 0) return c.json({ ok: false, fehler: "Keine änderbaren Felder übergeben (bezahltBetrag, bezahltAm, bemerkung, kategorieId, konto, gegenkonto, faelligkeitsdatum)." }, 400);
+  await db.update(incomingInvoices).set(set).where(eq(incomingInvoices.id, id));
+  await audit("beleg_korrigiert", { id, felder: Object.keys(set) });
+  const frisch = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  return c.json({
+    ok: true, id,
+    bezahltBetrag: Number(frisch!.bezahltBetrag),
+    bezahltAm: frisch!.bezahltAm,
+    offen: Math.max(0, Math.round((Number(frisch!.brutto) - Number(frisch!.bezahltBetrag)) * 100) / 100),
+    brutto: Number(frisch!.brutto), netto: Number(frisch!.netto), ust: Number(frisch!.ust),
+    lieferantName: frisch!.lieferantName, nummer: frisch!.nummer,
+  });
+});
+
+/** Beleg löschen — nur unbezahlte (Test-/Fehlerfassungen). GoBD: Gebuchtes bleibt. */
+app.delete("/beleg/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { incomingInvoices } = await import("@db/schema");
+  const db = getDb();
+  const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Eingangsrechnung nicht gefunden." }, 404);
+  if (r.bezahltAm) return c.json({ ok: false, fehler: "Bereits bezahlt/gebucht — Löschen wäre GoBD-brüchig. Korrektur per Gegenbeleg (typ: gutschrift)." }, 409);
+  await db.delete(incomingInvoices).where(eq(incomingInvoices.id, id));
+  await audit("beleg_geloescht", { id, lieferant: r.lieferantName, nummer: r.nummer, brutto: r.brutto });
+  return c.json({ ok: true, geloescht: id });
+});
+
+/** Bulk-Aktion auf Belege (#217): z. B. medizinische Altbelege bereinigen.
+ *  GoBD-Guard gilt pro Beleg (bezahlt/freigegeben → wird nicht gelöscht). */
+app.post("/belege/bulk", async (c) => {
+  const body = await bodyLesen(c);
+  const aktion = String(body.aktion ?? "");
+  if (aktion !== "loeschen") return c.json({ ok: false, fehler: "Nur aktion=loeschen unterstützt." }, 400);
+  const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
+  if (ids.length === 0) return c.json({ ok: false, fehler: "ids (Array von Beleg-IDs) erforderlich." }, 400);
+  const { incomingInvoices } = await import("@db/schema");
+  const { inArray } = await import("drizzle-orm");
+  const db = getDb();
+  const rows = await db.select().from(incomingInvoices).where(inArray(incomingInvoices.id, ids));
+  const ergebnisse: { id: number; ok: boolean; fehler?: string }[] = [];
+  for (const r of rows) {
+    if (r.bezahltAm) { ergebnisse.push({ id: r.id, ok: false, fehler: "bereits bezahlt — GoBD" }); continue; }
+    if (r.freigabe === "freigegeben") { ergebnisse.push({ id: r.id, ok: false, fehler: "freigegeben — GoBD" }); continue; }
+    await db.delete(incomingInvoices).where(eq(incomingInvoices.id, r.id));
+    ergebnisse.push({ id: r.id, ok: true });
+  }
+  await audit("belege_bulk_geloescht", { aktion, ids, ergebnisse });
+  return c.json({ ok: true, ergebnisse });
+});
+
+/** Beleg-Freigabe setzen (neu/geprueft/freigegeben) — audit-logged, GoBD-nachvollziehbar. */
+app.post("/beleg/:id/freigabe", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const zustand = String(body.zustand ?? "");
+  if (!["neu", "geprueft", "freigegeben"].includes(zustand)) {
+    return c.json({ ok: false, fehler: "zustand muss neu|geprueft|freigegeben sein." }, 400);
+  }
+  const { incomingInvoices } = await import("@db/schema");
+  const db = getDb();
+  const r = await db.query.incomingInvoices.findFirst({ where: eq(incomingInvoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Eingangsrechnung nicht gefunden." }, 404);
+  await db
+    .update(incomingInvoices)
+    .set({
+      freigabe: zustand as "neu" | "geprueft" | "freigegeben",
+      freigegebenAm: zustand === "freigegeben" ? new Date() : null,
+      freigegebenVon: zustand === "neu" ? null : "agent",
+    })
+    .where(eq(incomingInvoices.id, id));
+  await audit("beleg_freigabe", { id, zustand });
+  return c.json({ ok: true, id, zustand });
+});
+
+// ── Banking-Cleanup: Löschen, Status, Bearbeiten, Split ────────────────────
+app.delete("/bankbuchung/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { bankTransaktionen } = await import("@db/schema");
+  const db = getDb();
+  const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, id) });
+  if (!t) return c.json({ ok: false, fehler: "Buchung nicht gefunden." }, 404);
+  if (t.status === "zugeordnet" || t.invoiceId || t.incomingInvoiceId) {
+    return c.json({ ok: false, fehler: "Zugeordnete/verbuchte Buchungen bleiben unangetastet (GoBD) — erst Zuordnung lösen." }, 409);
+  }
+  await db.delete(bankTransaktionen).where(eq(bankTransaktionen.id, id));
+  await audit("buchung_geloescht", { id, name: t.name, betrag: t.betrag });
+  return c.json({ ok: true, geloescht: id });
+});
+
+app.post("/bankbuchungen/loeschen", async (c) => {
+  const body = await bodyLesen(c);
+  const ids = Array.isArray(body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
+  if (ids.length === 0) return c.json({ ok: false, fehler: "ids fehlt: [1,2,3]" }, 400);
+  const { bankTransaktionen } = await import("@db/schema");
+  const db = getDb();
+  let geloescht = 0;
+  const uebersprungen: number[] = [];
+  for (const id of ids) {
+    const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, id) });
+    if (!t || t.status === "zugeordnet" || t.invoiceId || t.incomingInvoiceId) {
+      uebersprungen.push(id);
+      continue;
+    }
+    await db.delete(bankTransaktionen).where(eq(bankTransaktionen.id, id));
+    geloescht++;
+  }
+  await audit("buchungen_geloescht", { geloescht, uebersprungen });
+  return c.json({ ok: true, geloescht, uebersprungen });
+});
+
+app.post("/bankbuchung/:id/status", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const status = String(body.status ?? "");
+  if (!["offen", "ignoriert"].includes(status)) return c.json({ ok: false, fehler: "status: offen|ignoriert" }, 400);
+  const { bankTransaktionen } = await import("@db/schema");
+  const db = getDb();
+  const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, id) });
+  if (!t) return c.json({ ok: false, fehler: "Buchung nicht gefunden." }, 404);
+  if (t.status === "zugeordnet") return c.json({ ok: false, fehler: "Zugeordnete Buchung — erst Zuordnung lösen." }, 409);
+  await db
+    .update(bankTransaktionen)
+    .set({ status: status as "offen" | "ignoriert" })
+    .where(eq(bankTransaktionen.id, id));
+  await audit("buchung_status", { id, status });
+  return c.json({ ok: true, id, status });
+});
+
+// ── Buchung bearbeiten (Text-Felder; Beträge bleiben unverändert) ──────────
+app.put("/bankbuchung/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const { bankTransaktionen } = await import("@db/schema");
+  const db = getDb();
+  const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, id) });
+  if (!t) return c.json({ ok: false, fehler: "Buchung nicht gefunden." }, 404);
+  const patch: Record<string, unknown> = {};
+  if (body.name !== undefined) patch.name = repariereText(String(body.name).slice(0, 255));
+  if (body.zweck !== undefined) patch.zweck = body.zweck === null ? null : repariereText(String(body.zweck));
+  if (body.bemerkung !== undefined) patch.bemerkung = body.bemerkung === null ? null : repariereText(String(body.bemerkung).slice(0, 500));
+  if (Object.keys(patch).length === 0) return c.json({ ok: false, fehler: "Nichts zu ändern (name/zweck/bemerkung)." }, 400);
+  await db.update(bankTransaktionen).set(patch).where(eq(bankTransaktionen.id, id));
+  await audit("buchung_bearbeitet", { id, ...patch });
+  return c.json({ ok: true, id });
+});
+
+// ── Buchung splitten (Teilbeträge einzeln zuordnen/kategorisieren) ─────────
+app.post("/bankbuchung/:id/split", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const teile = Array.isArray(body.teile) ? body.teile : [];
+  if (teile.length < 2) return c.json({ ok: false, fehler: "teile fehlt (mindestens 2): [{betrag, kategorieId?, name?, bemerkung?}]" }, 400);
+  const { bankTransaktionen, kategorien } = await import("@db/schema");
+  const db = getDb();
+  const t = await db.query.bankTransaktionen.findFirst({ where: eq(bankTransaktionen.id, id) });
+  if (!t) return c.json({ ok: false, fehler: "Buchung nicht gefunden." }, 404);
+  if (t.status === "zugeordnet") return c.json({ ok: false, fehler: "Zugeordnete Buchung — erst Zuordnung lösen, dann splitten." }, 409);
+
+  const summeTeile = teile.reduce((a: number, x: Record<string, unknown>) => a + Number(x.betrag ?? 0), 0);
+  const original = Number(t.betrag);
+  if (Math.abs(summeTeile - original) > 0.005) {
+    return c.json({ ok: false, fehler: `Teilsumme ${summeTeile.toFixed(2)} ≠ Buchungsbetrag ${original.toFixed(2)} — Teile müssen die Summe exakt decken.` }, 400);
+  }
+  // Kategorien validieren
+  for (const x of teile as Record<string, unknown>[]) {
+    if (x.kategorieId) {
+      const kat = await db.query.kategorien.findFirst({ where: eq(kategorien.id, Number(x.kategorieId)) });
+      if (!kat) return c.json({ ok: false, fehler: `Kategorie ${String(x.kategorieId)} nicht gefunden.` }, 404);
+    }
+  }
+
+  const neueIds: number[] = [];
+  for (const [i, x] of (teile as Record<string, unknown>[]).entries()) {
+    const betrag = Number(x.betrag);
+    const name = x.name ? String(x.name).slice(0, 255) : `${t.name} (Teil ${i + 1}/${teile.length})`;
+    const hash = createHash("sha256")
+      .update(`${t.bankAccountId}|split|${id}|${i}|${betrag.toFixed(2)}`)
+      .digest("hex")
+      .slice(0, 32);
+    const [{ id: neuId }] = await db
+      .insert(bankTransaktionen)
+      .values({
+        bankAccountId: t.bankAccountId,
+        importId: t.importId,
+        datum: t.datum,
+        name,
+        zweck: t.zweck,
+        betrag: betrag.toFixed(2),
+        gebuehr: null,
+        saldoNach: null,
+        hash,
+        kategorieId: x.kategorieId ? Number(x.kategorieId) : t.kategorieId,
+        bemerkung: x.bemerkung ? String(x.bemerkung).slice(0, 500) : `Split aus #${id}`,
+        status: "offen",
+      })
+      .$returningId();
+    neueIds.push(neuId);
+  }
+  // Original bleibt als ignoriertes Archiv erhalten (Nachvollziehbarkeit)
+  await db
+    .update(bankTransaktionen)
+    .set({ status: "ignoriert", bemerkung: `Gesplittet in ${teile.length} Teile (${neueIds.join(", ")})` })
+    .where(eq(bankTransaktionen.id, id));
+  await audit("buchung_gesplittet", { id, teile: neueIds });
+  return c.json({ ok: true, originalIgnoriert: id, teile: neueIds });
+});
+
+// ── Bank-Import: Historie, Löschen (GoBD-Guard), CSV/PDF-Import ────────────
+app.get("/bankimporte", async (c) => {
+  const kontoId = c.req.query("bankAccountId") ? Number(c.req.query("bankAccountId")) : null;
+  const db = getDb();
+  const rows = await db
+    .select()
+    .from(bankImporte)
+    .where(kontoId ? eq(bankImporte.bankAccountId, kontoId) : undefined)
+    .orderBy(desc(bankImporte.createdAt))
+    .limit(50);
+  return c.json({
+    importe: rows.map((r) => ({
+      id: r.id, bankAccountId: r.bankAccountId, dateiname: r.dateiname,
+      vorlage: r.vorlage, zeilen: r.zeilen, duplikate: r.duplikate,
+      summeEin: r.summeEin ? Number(r.summeEin) : null, summeAus: r.summeAus ? Number(r.summeAus) : null,
+      erstelltAm: r.createdAt,
+    })),
+  });
+});
+
+app.delete("/bankimport/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { bankTransaktionen } = await import("@db/schema");
+  const db = getDb();
+  const zugeordnet = await db
+    .select({ id: bankTransaktionen.id })
+    .from(bankTransaktionen)
+    .where(and(eq(bankTransaktionen.importId, id), eq(bankTransaktionen.status, "zugeordnet")))
+    .limit(1);
+  if (zugeordnet.length > 0) {
+    return c.json({ ok: false, fehler: "Aus diesem Import sind bereits Zahlungen verbucht — Import bleibt (GoBD)." }, 409);
+  }
+  await db.delete(bankTransaktionen).where(eq(bankTransaktionen.importId, id));
+  await db.delete(bankImporte).where(eq(bankImporte.id, id));
+  await audit("import_geloescht", { importId: id });
+  return c.json({ ok: true, geloescht: id });
+});
+
+const bankImportHandler = async (c: Context) => {
+  const body = await bodyLesen(c);
+  const bankAccountId = Number(body.bankAccountId);
+  if (!bankAccountId) return c.json({ ok: false, fehler: "bankAccountId fehlt." }, 400);
+  const dateiname = String(body.dateiname ?? "import");
+  const db = getDb();
+  const { bankAccounts } = await import("@db/schema");
+  const konto = await db.query.bankAccounts.findFirst({ where: eq(bankAccounts.id, bankAccountId) });
+  if (!konto) return c.json({ ok: false, fehler: "Bankkonto nicht gefunden." }, 404);
+
+  // PDF (base64) oder CSV (Text) — beide Wege produktionserprobt
+  if (body.pdfBase64) {
+    const { liesSumUpKontoauszug } = await import("./lib/sumupKontoauszug");
+    const { persistiereUndMatche } = await import("./bankTransaktionenRouter");
+    const { zeilen, uebersprungen, uebersprungeneZeilen, meta } = await liesSumUpKontoauszug(
+      new Uint8Array(Buffer.from(String(body.pdfBase64), "base64")),
+    );
+    const ergebnis = await persistiereUndMatche(bankAccountId, dateiname, "SumUp Kontoauszug (PDF)", zeilen, uebersprungen);
+    await audit("bankimport_pdf", { bankAccountId, importiert: ergebnis.importiert, duplikate: ergebnis.duplikate });
+    return c.json({ ok: true, ...ergebnis, uebersprungeneZeilen, auszugMeta: meta });
+  }
+
+  // csvBase64: Rohbytes serverseitig dekodieren (UTF-8 strikt, Fallback Windows-1252) —
+  // rettet Umlaute aus Excel-/Legacy-Exporten, die als Text schon zerstört wären
+  let csvText = String(body.csvText ?? "");
+  if (body.csvBase64) {
+    const bytes = Buffer.from(String(body.csvBase64), "base64");
+    try {
+      csvText = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      csvText = new TextDecoder("windows-1252").decode(bytes);
+    }
+  }
+  if (!csvText.trim()) return c.json({ ok: false, fehler: "pdfBase64, csvBase64 oder csvText nötig." }, 400);
+  const { parseCsv, errate, parseZeilen, parseSumUpVollZeilen, parseSumUpBerichtZeilen, persistiereUndMatche } = await import("./bankTransaktionenRouter");
+  const rows = parseCsv(csvText);
+  if (rows.length === 0) return c.json({ ok: false, fehler: "Keine Datenzeilen in der CSV gefunden." }, 400);
+  const { vorlage, ...mapping } = errate(Object.keys(rows[0]));
+  const istVoll = mapping.betrag === "__sumup_voll__";
+  const istBericht = mapping.betrag === "__sumup_bericht__";
+  const { zeilen, uebersprungen } = istVoll
+    ? parseSumUpVollZeilen(rows)
+    : istBericht
+      ? parseSumUpBerichtZeilen(rows)
+      : { zeilen: parseZeilen(rows, mapping), uebersprungen: 0 };
+  const ergebnis = await persistiereUndMatche(bankAccountId, dateiname, vorlage, zeilen, uebersprungen);
+  await audit("bankimport_csv", { bankAccountId, vorlage, importiert: ergebnis.importiert, duplikate: ergebnis.duplikate });
+  return c.json({ ok: true, vorlage, ...ergebnis });
+};
+app.post("/bankimport", bankImportHandler);
+// Alias (ReWaWi): /bankbuchungen/import führt zum selben Handler
+app.post("/bankbuchungen/import", bankImportHandler);
+
+// ── Berichte (Berichtszentrale; Kundennamen pseudonymisiert) ───────────────
+app.get("/berichte/katalog", async (c) => {
+  const { BERICHT_KATALOG } = await import("./lib/berichte");
+  return c.json({ berichte: BERICHT_KATALOG });
+});
+
+app.get("/berichte/:id", async (c) => {
+  const id = c.req.param("id");
+  const heuteS = heute();
+  const von = c.req.query("von") ?? `${heuteS.slice(0, 4)}-01-01`;
+  const bis = c.req.query("bis") ?? heuteS;
+  const kontoId = c.req.query("kontoId") ? Number(c.req.query("kontoId")) : undefined;
+  const satz = c.req.query("satz") ? Number(c.req.query("satz")) : undefined;
+  const format = c.req.query("format") ?? "json"; // json | csv | pdf
+  const { baueBericht } = await import("./lib/berichte");
+  try {
+    const bericht = await baueBericht(id, { von, bis, kontoId, satz });
+    // DSGVO: Kundennamen in Berichten pseudonymisieren (gilt für alle Ausgabeformate)
+    const { ladeSynonymKarte, agentName } = await import("./lib/pseudonym");
+    const karte = await ladeSynonymKarte();
+    if (karte.aktiv && ["debitoren", "zahlungsverhalten", "umsatz-kunden", "zm"].includes(id)) {
+      const kunden = await getDb().select().from(customers);
+      bericht.zeilen = bericht.zeilen.map((z) => ({
+        ...z,
+        zellen: z.zellen.map((v) => {
+          if (typeof v !== "string") return v;
+          const k = kunden.find((x) => x.name === v);
+          return k ? agentName(karte, k.id, k.name) : v;
+        }),
+      }));
+    }
+
+    if (format === "csv") {
+      const esc = (v: string | number | null) => `"${(v === null || v === undefined ? "" : String(v)).replaceAll('"', '""')}"`;
+      const dez = (v: unknown, rechts?: boolean) =>
+        typeof v === "number" && rechts ? String(v).replace(".", ",") : v;
+      const zeilen = [
+        bericht.spalten.map((s) => esc(s.titel)).join(";"),
+        ...bericht.zeilen.map((z) => z.zellen.map((v, i) => esc(dez(v, bericht.spalten[i]?.rechts) as string | number | null)).join(";")),
+        ...(bericht.summenZeile ? [bericht.summenZeile.map((v, i) => esc(dez(v, bericht.spalten[i]?.rechts) as string | number | null)).join(";")] : []),
+      ];
+      const csv = "﻿" + zeilen.join("\r\n");
+      return c.json({
+        ok: true,
+        dateiname: `${bericht.id}_${bericht.zeitraum.von}_${bericht.zeitraum.bis}.csv`,
+        base64: Buffer.from(csv, "utf8").toString("base64"),
+        mime: "text/csv",
+      });
+    }
+
+    if (format === "pdf") {
+      const { renderBerichtPdf } = await import("./lib/berichtPdf");
+      const pdf = await renderBerichtPdf(bericht);
+      return c.json({
+        ok: true,
+        dateiname: `${bericht.id}_${bericht.zeitraum.von}_${bericht.zeitraum.bis}.pdf`,
+        base64: pdf.toString("base64"),
+        mime: "application/pdf",
+      });
+    }
+
+    return c.json(bericht);
+  } catch (e) {
+    return c.json({ ok: false, fehler: e instanceof Error ? e.message : String(e) }, 400);
+  }
+});
+
+// ── Statistik & UStVA ───────────────────────────────────────────────────────
+app.get("/statistik/ausgaben", async (c) => {
+  const jahr = c.req.query("jahr") ?? new Date().toISOString().slice(0, 4);
+  const { incomingInvoices, kategorien } = await import("@db/schema");
+  const db = getDb();
+  const zeilen = await db
+    .select({ e: incomingInvoices, kategorieName: kategorien.name })
+    .from(incomingInvoices)
+    .leftJoin(kategorien, eq(incomingInvoices.kategorieId, kategorien.id))
+    .orderBy(asc(incomingInvoices.rechnungsdatum));
+  const imJahr = zeilen.filter((r) => r.e.rechnungsdatum.startsWith(jahr));
+  const proMonat = new Map<string, number>();
+  const proKategorie = new Map<string, number>();
+  for (const r of imJahr) {
+    const m = r.e.rechnungsdatum.slice(0, 7);
+    proMonat.set(m, (proMonat.get(m) ?? 0) + Number(r.e.brutto));
+    const kat = r.kategorieName ?? "(ohne Kategorie)";
+    proKategorie.set(kat, (proKategorie.get(kat) ?? 0) + Number(r.e.brutto));
+  }
+
+  // Kategorisierte Bank-Ausgaben ohne Belegbezug (Dedup-Regel wie DATEV):
+  // werden zusätzlich gezählt — genau dafür ist die Kontierung da.
+  const { bankTransaktionen, kategorien: katTabelle } = await import("@db/schema");
+  const { and, isNull, lt, sql } = await import("drizzle-orm");
+  const bankZeilen = await db
+    .select({ betrag: bankTransaktionen.betrag, datum: bankTransaktionen.datum, kategorieName: katTabelle.name })
+    .from(bankTransaktionen)
+    .leftJoin(katTabelle, eq(bankTransaktionen.kategorieId, katTabelle.id))
+    .where(
+      and(
+        lt(bankTransaktionen.betrag, "0"),
+        isNull(bankTransaktionen.invoiceId),
+        isNull(bankTransaktionen.incomingInvoiceId),
+        sql`${bankTransaktionen.kategorieId} IS NOT NULL`,
+      ),
+    );
+  let bankAnzahl = 0;
+  let bankSumme = 0;
+  for (const t of bankZeilen) {
+    if (!t.datum.startsWith(jahr)) continue;
+    bankAnzahl++;
+    const wert = Math.abs(Number(t.betrag));
+    bankSumme += wert;
+    const m = t.datum.slice(0, 7);
+    proMonat.set(m, (proMonat.get(m) ?? 0) + wert);
+    const kat = t.kategorieName ?? "(ohne Kategorie)";
+    proKategorie.set(kat, (proKategorie.get(kat) ?? 0) + wert);
+  }
+  return c.json({
+    jahr,
+    gesamtBrutto: imJahr.reduce((a, r) => a + Number(r.e.brutto), 0) + bankSumme,
+    anzahl: imJahr.length + bankAnzahl,
+    davonBankOhneBeleg: { anzahl: bankAnzahl, brutto: bankSumme },
+    proMonat: [...proMonat.entries()].map(([monat, brutto]) => ({ monat, brutto })),
+    proKategorie: [...proKategorie.entries()].map(([kategorie, brutto]) => ({ kategorie, brutto })),
+  });
+});
+
+app.get("/ustva", async (c) => {
+  const monat = c.req.query("monat") ?? new Date().toISOString().slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(monat)) return c.json({ ok: false, fehler: "monat im Format JJJJ-MM nötig." }, 400);
+  const { ne } = await import("drizzle-orm");
+  const { incomingInvoices } = await import("@db/schema");
+  const db = getDb();
+  // Proforma-Rechnungen sind keine Buchungsbelege (kein Umsatz, keine USt) —
+  // gleiche Filterregel wie statsRouter/exportRouter.
+  const [ausgaben, items, eingehende] = await Promise.all([
+    db.select().from(invoices).where(and(eq(invoices.status, "finalisiert"), ne(invoices.typ, "proforma"))),
+    db.select().from(invoiceItems),
+    db.select().from(incomingInvoices),
+  ]);
+  const imMonat = ausgaben.filter((r) => r.rechnungsdatum.startsWith(monat));
+  const ausMap = new Map<number, { basis: number; ust: number }>();
+  for (const r of imMonat) {
+    const pos = items.filter((it) => it.invoiceId === r.id);
+    const saetze = new Set(pos.map((it) => it.ustSatz));
+    const satz = saetze.size === 1 ? [...saetze][0] : -1;
+    const netto = Number(r.netto);
+    const ust = Number(r.brutto) - netto;
+    const e = ausMap.get(satz) ?? { basis: 0, ust: 0 };
+    e.basis += netto;
+    e.ust += ust;
+    ausMap.set(satz, e);
+  }
+  const einMonat = eingehende.filter((r) => r.rechnungsdatum.startsWith(monat));
+  const vorMap = new Map<number, { basis: number; ust: number }>();
+  for (const r of einMonat) {
+    let saetze = new Set<number>();
+    try {
+      const pos = JSON.parse(r.positionenJson ?? "[]") as { ustSatz: number }[];
+      saetze = new Set(pos.map((p) => p.ustSatz));
+    } catch { /* egal */ }
+    const satz = saetze.size === 1 ? [...saetze][0] : -1;
+    const e = vorMap.get(satz) ?? { basis: 0, ust: 0 };
+    e.basis += Number(r.netto);
+    e.ust += Number(r.ust);
+    vorMap.set(satz, e);
+  }
+  const zuListe = (m: Map<number, { basis: number; ust: number }>) =>
+    [...m.entries()].map(([satz, v]) => ({ satz, ...v })).sort((a, b) => b.basis - a.basis);
+  const ustGesamt = [...ausMap.values()].reduce((a, v) => a + v.ust, 0);
+  const vorGesamt = [...vorMap.values()].reduce((a, v) => a + v.ust, 0);
+  return c.json({
+    monat,
+    ausgangsrechnungen: zuListe(ausMap),
+    eingangsrechnungen: zuListe(vorMap),
+    umsatzsteuer: ustGesamt,
+    vorsteuer: vorGesamt,
+    zahllast: ustGesamt - vorGesamt,
+  });
+});
+
+// ── DATEV-Export per API (+ GET-Alias für einfache Abrufe) ─────────────────
+async function datevExportAntwort(c: Context, von: string, bis: string, nurFreigegebene: boolean) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(von) || !/^\d{4}-\d{2}-\d{2}$/.test(bis)) {
+    return c.json({ ok: false, fehler: "von/bis im Format JJJJ-MM-TT nötig." }, 400);
+  }
+  const { baueDatevStapel } = await import("./exportRouter");
+  const { pseudonymAktiv } = await import("./lib/pseudonym");
+  const r = await baueDatevStapel(von, bis, {
+    nurFreigegebene,
+    patientenPseudonyme: await pseudonymAktiv(),
+  });
+  await audit("datev_export", { von, bis, anzahl: r.anzahlBuchungen, belege: r.anzahlBelege });
+  return c.json({
+    ok: true,
+    dateiname: r.dateiname,
+    anzahlBuchungen: r.anzahlBuchungen,
+    hinweise: r.hinweise,
+    csvBase64: Buffer.from(r.csv, "utf8").toString("base64"),
+    anzahlBelege: r.anzahlBelege,
+    belegeDateiname: r.belegeDateiname ?? null,
+    belegeZipBase64: r.belegeZipBase64 ?? null,
+  });
+}
+
+app.post("/datev-export", async (c) => {
+  const body = await bodyLesen(c);
+  return datevExportAntwort(c, String(body.von ?? ""), String(body.bis ?? ""), body.nurFreigegebene === true || body.nurFreigegebene === 1);
+});
+
+// GET-Alias (ReWaWi-Kompatibilität): Parameter als Query statt Body.
+app.get("/export/datev", async (c) => {
+  const nf = c.req.query("nurFreigegebene");
+  return datevExportAntwort(c, c.req.query("von") ?? "", c.req.query("bis") ?? "", nf === "1" || nf === "true");
+});
+
+/** Monatspaket für die Kanzlei (Stapel + Beleg-ZIP + EÜR/OP-Listen-PDFs als Anhang-Satz). */
+app.post("/stb-paket", async (c) => {
+  const body = await bodyLesen(c);
+  const von = String(body.von ?? "");
+  const bis = String(body.bis ?? "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(von) || !/^\d{4}-\d{2}-\d{2}$/.test(bis)) {
+    return c.json({ ok: false, fehler: "von/bis im Format JJJJ-MM-TT nötig." }, 400);
+  }
+  const db = getDb();
+  const { pseudonymAktiv } = await import("./lib/pseudonym");
+  const { anhaenge } = await (await import("./exportRouter")).baueStbPaketBestandteile(von, bis, {
+    patientenPseudonyme: await pseudonymAktiv(),
+  });
+  const einst = await db.query.companySettings.findFirst();
+  await audit("stb_paket", { von, bis, anhaenge: anhaenge.length });
+  return c.json({
+    ok: true,
+    anhaenge,
+    kanzleiAdresse: einst?.steuerberaterEmail ?? null,
+    hinweis: "Direkt weiterverwendbar als anhaenge in POST /mail/entwurf.",
+  });
+});
+
+/** Klärungen lesen (offene Rückfragen der Kanzlei an Belege). */
+app.get("/klaerungen", async (c) => {
+  const { belegKlaerungen, incomingInvoices } = await import("@db/schema");
+  const { ne } = await import("drizzle-orm");
+  const nurAktive = c.req.query("aktiv") !== "0";
+  const rows = await getDb()
+    .select({ k: belegKlaerungen, lieferant: incomingInvoices.lieferantName, nummer: incomingInvoices.nummer })
+    .from(belegKlaerungen)
+    .leftJoin(incomingInvoices, eq(belegKlaerungen.incomingInvoiceId, incomingInvoices.id))
+    .where(nurAktive ? ne(belegKlaerungen.status, "geklaert") : undefined)
+    .orderBy(desc(belegKlaerungen.updatedAt))
+    .limit(200);
+  return c.json({
+    anzahl: rows.length,
+    klaerungen: rows.map((r) => ({
+      incomingInvoiceId: r.k.incomingInvoiceId,
+      frage: r.k.frage,
+      antwort: r.k.antwort,
+      status: r.k.status,
+      lieferant: r.lieferant,
+      nummer: r.nummer,
+    })),
+  });
+});
+
+// ── Zahlungen & Zahlungsstand ───────────────────────────────────────────────
+app.get("/rechnung/:id/zahlungen", async (c) => {
+  const id = Number(c.req.param("id"));
+  const { bankTransaktionen, bankAccounts } = await import("@db/schema");
+  const { ladeSynonymKarte, maskiereGegenstelle } = await import("./lib/pseudonym");
+  const karte = await ladeSynonymKarte();
+  const db = getDb();
+  const r = await db.query.invoices.findFirst({ where: eq(invoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Rechnung nicht gefunden." }, 404);
+  const rows = await db
+    .select({ t: bankTransaktionen, konto: bankAccounts.bezeichnung })
+    .from(bankTransaktionen)
+    .leftJoin(bankAccounts, eq(bankTransaktionen.bankAccountId, bankAccounts.id))
+    .where(eq(bankTransaktionen.invoiceId, id))
+    .orderBy(asc(bankTransaktionen.datum));
+  const summeBuchungen = rows.reduce((a, x) => a + Number(x.t.zugeordneterBetrag ?? x.t.betrag), 0);
+  return c.json({
+    rechnungId: id,
+    nummer: r.nummer,
+    brutto: Number(r.brutto),
+    bezahltBetrag: Number(r.bezahltBetrag),
+    bezahltAm: r.bezahltAm,
+    summeZuordnungen: Math.round(summeBuchungen * 100) / 100,
+    differenzManuell: Math.round((Number(r.bezahltBetrag) - summeBuchungen) * 100) / 100,
+    hinweis: "differenzManuell ≠ 0 = Betrag wurde manuell (ohne Bankzuordnung) gebucht",
+    zahlungen: rows.map((x) => ({
+      transaktionId: x.t.id,
+      datum: x.t.datum,
+      betrag: Number(x.t.betrag),
+      zugeordneterBetrag: x.t.zugeordneterBetrag ? Number(x.t.zugeordneterBetrag) : null,
+      zugeordnetAm: x.t.zugeordnetAm,
+      name: maskiereGegenstelle(karte, x.t.name),
+      konto: x.konto,
+      status: x.t.status,
+    })),
+  });
+});
+
+/**
+ * Zahlungsstand korrigieren (v1.21.11, Bus #199): expliziter Wert statt Aufaddieren —
+ * für Fälle wie „bezahltBetrag = 2× brutto" durch frühere Doppelbuchung.
+ * Erlaubt: 0 ≤ bezahltBetrag ≤ brutto. bezahltAm wird bei 0 entfernt, sonst beibehalten
+ * bzw. per Feld gesetzt.
+ */
+app.patch("/rechnung/:id/zahlungsstand", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const db = getDb();
+  const r = await db.query.invoices.findFirst({ where: eq(invoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Rechnung nicht gefunden." }, 404);
+  if (body.bezahltBetrag === undefined) return c.json({ ok: false, fehler: "bezahltBetrag (Zahl) erforderlich." }, 400);
+  const b = Number(body.bezahltBetrag);
+  const brutto = Number(r.brutto);
+  if (!Number.isFinite(b) || b < 0 || b > brutto + 0.004) {
+    return c.json({ ok: false, fehler: `bezahltBetrag muss zwischen 0 und brutto (${brutto.toFixed(2)}) liegen — aktuell ${Number(r.bezahltBetrag).toFixed(2)}.` }, 400);
+  }
+  const patch: Record<string, unknown> = { bezahltBetrag: b.toFixed(2) };
+  if (b <= 0.004) patch.bezahltAm = null;
+  else if (body.bezahltAm && /^\d{4}-\d{2}-\d{2}$/.test(String(body.bezahltAm))) patch.bezahltAm = String(body.bezahltAm);
+  else if (!r.bezahltAm) patch.bezahltAm = heute();
+  await db.update(invoices).set(patch).where(eq(invoices.id, id));
+  await audit("rechnung_zahlungsstand_korrigiert", { id, vorher: Number(r.bezahltBetrag), nachher: b });
+  return c.json({
+    ok: true, id,
+    bezahltBetrag: b,
+    bezahltAm: patch.bezahltAm !== undefined ? patch.bezahltAm : r.bezahltAm,
+    offen: Math.max(0, Math.round((brutto - b) * 100) / 100),
+  });
+});
+
+/** Entwurf korrigieren: rechnungsdatum/faelligkeitsdatum (nur Entwürfe, GoBD). */
+app.patch("/rechnung-entwurf/:id", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const db = getDb();
+  const r = await db.query.invoices.findFirst({ where: eq(invoices.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Rechnung nicht gefunden." }, 404);
+  if (r.status !== "entwurf") return c.json({ ok: false, fehler: "Nur Entwürfe sind korrigierbar (GoBD)." }, 409);
+  const patch: Record<string, unknown> = {};
+  if (body.rechnungsdatum && /^\d{4}-\d{2}-\d{2}$/.test(String(body.rechnungsdatum))) patch.rechnungsdatum = String(body.rechnungsdatum);
+  if (body.faelligkeitsdatum && /^\d{4}-\d{2}-\d{2}$/.test(String(body.faelligkeitsdatum))) patch.faelligkeitsdatum = String(body.faelligkeitsdatum);
+  if (Object.keys(patch).length === 0) return c.json({ ok: false, fehler: "rechnungsdatum und/oder faelligkeitsdatum (JJJJ-MM-TT) angeben." }, 400);
+  // #191: fachliche Validierung — Fälligkeit nie vor dem Rechnungsdatum
+  const rd = (patch.rechnungsdatum as string | undefined) ?? r.rechnungsdatum;
+  const fd = (patch.faelligkeitsdatum as string | undefined) ?? r.faelligkeitsdatum;
+  if (fd < rd) {
+    return c.json({ ok: false, fehler: `faelligkeitsdatum (${fd}) darf nicht vor rechnungsdatum (${rd}) liegen. Für „sofort zahlbar" beide Daten identisch setzen.` }, 400);
+  }
+  await db.update(invoices).set(patch).where(eq(invoices.id, id));
+  await audit("entwurf_korrigiert", { id, ...patch });
+  return c.json({ ok: true, id, rechnungsdatum: rd, faelligkeitsdatum: fd });
+});
+
+/** Alle Gutschriften (mit Rechnungsbezug; Kundennamen pseudonymisiert). */
+app.get("/gutschriften", async (c) => {
+  const { creditNotes } = await import("@db/schema");
+  const { ladeSynonymKarte, agentName } = await import("./lib/pseudonym");
+  const karte = await ladeSynonymKarte();
+  const db = getDb();
+  const rows = await db
+    .select({ g: creditNotes, rechnungNummer: invoices.nummer })
+    .from(creditNotes)
+    .leftJoin(invoices, eq(creditNotes.invoiceId, invoices.id))
+    .orderBy(desc(creditNotes.datum), desc(creditNotes.id))
+    .limit(200);
+  const kunden = await db.query.customers.findMany();
+  return c.json({
+    anzahl: rows.length,
+    gutschriften: rows.map((x) => ({
+      id: x.g.id,
+      nummer: x.g.nummer,
+      status: x.g.status,
+      datum: x.g.datum,
+      rechnung: x.rechnungNummer,
+      rechnungId: x.g.invoiceId,
+      kunde: agentName(karte, kunden.find((k) => k.name === x.g.kundeName)?.id ?? 0, x.g.kundeName),
+      netto: Number(x.g.netto),
+      ust: Number(x.g.ust),
+      brutto: Number(x.g.brutto),
+      grund: x.g.grund,
+    })),
+  });
+});
+
+// ── Unternehmens-Stammdaten (Bus #85): lesen + mergen, schreib-auditiert ────
+// Ergänzt GET/PUT /einstellungen (Praxis-Felder) um die Kanzlei-/Bank-Kennwerte.
+const UNTERNEHMEN_FELDER = [
+  "name", "strasse", "plz", "ort", "land", "email", "telefon", "webseite",
+  "ustIdNr", "steuernummer", "handelsregister",
+  "eori", "betriebsnummer", "bgMitgliedsnummer", "ihk", "glaeubigerId",
+] as const;
+
+app.get("/unternehmen", async (c) => {
+  const s = await getDb().query.companySettings.findFirst({ where: eq(companySettings.id, 1) });
+  if (!s) return c.json({ ok: false, fehler: "Stammdaten nicht gefunden." }, 404);
+  const daten: Record<string, unknown> = {};
+  for (const f of UNTERNEHMEN_FELDER) daten[f] = (s as Record<string, unknown>)[f] ?? null;
+  return c.json(daten);
+});
+
+app.post("/unternehmen", async (c) => {
+  const body = await bodyLesen(c);
+  const patch: Record<string, unknown> = {};
+  for (const f of UNTERNEHMEN_FELDER) {
+    if (body[f] !== undefined) {
+      const v = String(body[f]).trim();
+      patch[f] = v === "" ? null : v.slice(0, 255);
+    }
+  }
+  if (Object.keys(patch).length === 0) {
+    return c.json({ ok: false, fehler: `Keine Felder zum Aktualisieren. Erlaubt: ${UNTERNEHMEN_FELDER.join(", ")}` }, 400);
+  }
+  const db = getDb();
+  const bestehend = await db.query.companySettings.findFirst({ where: eq(companySettings.id, 1) });
+  if (bestehend) {
+    await db.update(companySettings).set(patch).where(eq(companySettings.id, 1));
+  } else {
+    // Erstbefüllung: Pflichtfelder der Singleton-Zeile mit Platzhaltern füllen
+    await db.insert(companySettings).values({
+      id: 1, name: "Praxis", strasse: "—", plz: "—", ort: "—", ...patch,
+    } as never);
+  }
+  await audit("unternehmen_aktualisiert", { felder: Object.keys(patch), werte: patch });
+  return c.json({ ok: true, aktualisiert: Object.keys(patch) });
+});
+
+// ── Posteingang (Postmanager): lesen + Status abhaken ──────────────────────
+app.get("/posteingang", async (c) => {
+  const { postEingang, suppliers } = await import("@db/schema");
+  const status = c.req.query("status"); // neu / gebucht / abgelegt
+  const db = getDb();
+  const rows = await db
+    .select({ p: postEingang, lieferantName: suppliers.name })
+    .from(postEingang)
+    .leftJoin(suppliers, eq(postEingang.absenderLieferantId, suppliers.id))
+    .where(status ? eq(postEingang.status, status as "neu" | "gebucht" | "abgelegt") : undefined)
+    .orderBy(desc(postEingang.createdAt))
+    .limit(100);
+  return c.json({
+    anzahl: rows.length,
+    eintraege: rows.map((r) => ({
+      id: r.p.id,
+      typ: r.p.typ,
+      status: r.p.status,
+      stichwort: r.p.stichwort,
+      betrag: r.p.betrag ? Number(r.p.betrag) : null,
+      faelligAm: r.p.faelligAm,
+      wiedervorlageAm: r.p.wiedervorlageAm,
+      lieferant: r.lieferantName ?? r.p.absenderFreitext,
+      quelle: r.p.quelle,
+      mime: r.p.mime,
+      originalname: r.p.originalname,
+      erstelltAm: r.p.createdAt,
+    })),
+  });
+});
+
+/** Postmanager-Eintrag abhaken (gebucht/abgelegt) — der fehlende Bearbeitungsweg per API. */
+app.post("/posteingang/:id/status", async (c) => {
+  const id = Number(c.req.param("id"));
+  const body = await bodyLesen(c);
+  const status = String(body.status ?? "");
+  if (!["neu", "gebucht", "abgelegt"].includes(status)) {
+    return c.json({ ok: false, fehler: "status muss neu|gebucht|abgelegt sein." }, 400);
+  }
+  const { postEingang } = await import("@db/schema");
+  const db = getDb();
+  const r = await db.query.postEingang.findFirst({ where: eq(postEingang.id, id) });
+  if (!r) return c.json({ ok: false, fehler: "Eintrag nicht gefunden." }, 404);
+  await db.update(postEingang).set({ status: status as "neu" | "gebucht" | "abgelegt" }).where(eq(postEingang.id, id));
+  await audit("posteingang_status", { id, status });
+  return c.json({ ok: true, id, status });
+});
 
 // Unbekannte Pfade: JSON statt leerem Body (Bus #167 — Agenten raten sonst — Agenten raten sonst
 // das Schema). Immer zuletzt registrieren.

@@ -6,9 +6,13 @@ import { APP_VERSION } from "@/const";
 import type { Recht } from "@contracts/constants";
 import {
   LayoutDashboard,
+  ChartColumn,
+  FileBarChart2,
+  MessageCircleQuestion,
   Calendar,
   Video,
   ClipboardList,
+  Contact,
   FileUp,
   Landmark,
   FileText,
@@ -26,6 +30,9 @@ import {
   MailOpen,
   CalendarClock,
   LogOut,
+  LifeBuoy,
+  ShoppingCart,
+  Truck,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -35,19 +42,24 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
+import { SupportDialog } from "./SupportDialog";
 
 type NavEintrag = {
   to: string;
   label: string;
   icon: LucideIcon;
   end?: boolean;
-  recht?: Recht;
+  recht?: Recht | Recht[];
   adminNur?: boolean;
 };
 type NavGruppe = { id: string; titel: string; eintraege: NavEintrag[] };
 
 const OBEN: NavEintrag[] = [
   { to: "/", label: "Übersicht", icon: LayoutDashboard, end: true },
+  { to: "/statistik", label: "Statistik", icon: ChartColumn, recht: ["abrechnung", "kanzlei", "steuerberater"] },
+  { to: "/berichte", label: "Berichte", icon: FileBarChart2, recht: ["abrechnung", "kanzlei", "steuerberater"] },
+  { to: "/klaerungen", label: "Klärungsfälle", icon: MessageCircleQuestion, recht: ["abrechnung", "kanzlei", "steuerberater"] },
+  { to: "/kanzlei", label: "Kanzlei", icon: Landmark, recht: ["abrechnung", "kanzlei", "steuerberater"] },
   { to: "/kalender", label: "Kalender", icon: Calendar, recht: "kalender" },
   { to: "/online-termine", label: "Online-Termine", icon: Video, recht: "kalender" },
 ];
@@ -79,25 +91,42 @@ const GRUPPEN: NavGruppe[] = [
     ],
   },
   {
-    id: "abrechnung",
-    titel: "Abrechnung",
+    id: "eingang",
+    titel: "Posteingang",
     eintraege: [
       { to: "/import", label: "Import", icon: FileUp, recht: "abrechnung" },
-      { to: "/rechnungen", label: "Rechnungen", icon: FileText, recht: "abrechnung" },
-      { to: "/kostenplaene", label: "Kostenvoranschläge", icon: ClipboardList, recht: "abrechnung" },
-      { to: "/gutschriften", label: "Gutschriften", icon: Receipt, recht: "abrechnung" },
-      { to: "/e-rechnungen", label: "Eingangsbelege", icon: FileDown, recht: "abrechnung" },
-      { to: "/mail", label: "Postfach", icon: MailOpen, recht: "abrechnung" },
-      { to: "/kontakte", label: "Kontakte", icon: Users, recht: "abrechnung" },
+      { to: "/mail", label: "Mail", icon: MailOpen, recht: "abrechnung" },
       { to: "/posteingang", label: "Post Manager", icon: MailOpen, recht: "abrechnung" },
       { to: "/zahlungsziele", label: "Zahlungsziele", icon: CalendarClock, recht: "abrechnung" },
-      { to: "/bank", label: "Bank", icon: Landmark, recht: "abrechnung" },
+    ],
+  },
+  {
+    id: "verkauf",
+    titel: "Verkauf",
+    eintraege: [
+      { to: "/angebote", label: "Angebote", icon: FileSignature, recht: "abrechnung" },
+      { to: "/rechnungen", label: "Rechnungen", icon: FileText, recht: ["abrechnung", "kanzlei", "steuerberater"] },
+      { to: "/kostenplaene", label: "Kostenvoranschläge", icon: ClipboardList, recht: "abrechnung" },
+      { to: "/gutschriften", label: "Gutschriften", icon: Receipt, recht: ["abrechnung", "kanzlei", "steuerberater"] },
+      { to: "/lieferscheine", label: "Lieferscheine", icon: Truck, recht: "abrechnung" },
+    ],
+  },
+  {
+    id: "einkauf",
+    titel: "Einkauf & Bank",
+    eintraege: [
+      { to: "/bestellungen", label: "Bestellungen", icon: ShoppingCart, recht: "abrechnung" },
+      { to: "/e-rechnungen", label: "Eingangsbelege", icon: FileDown, recht: ["abrechnung", "kanzlei"] },
+      { to: "/bank", label: "Banking", icon: Landmark, recht: ["abrechnung", "kanzlei", "steuerberater"] },
     ],
   },
   {
     id: "stammdaten",
     titel: "Stammdaten",
     eintraege: [
+      { to: "/kunden", label: "Kunden", icon: Users, recht: "abrechnung" },
+      { to: "/kontakte", label: "Kontakte", icon: Contact, recht: "abrechnung" },
+      { to: "/lieferanten", label: "Lieferanten", icon: Building2, recht: "abrechnung" },
       { to: "/produkte", label: "Leistungen", icon: Package, recht: "abrechnung" },
       { to: "/lager", label: "Lager", icon: Package2, recht: "lager" },
     ],
@@ -105,7 +134,7 @@ const GRUPPEN: NavGruppe[] = [
 ];
 
 const UNTEN: NavEintrag[] = [
-  { to: "/unternehmen", label: "Unternehmen", icon: Building2, recht: "abrechnung" },
+  { to: "/unternehmen", label: "Unternehmen", icon: Building2, recht: ["abrechnung", "kanzlei", "steuerberater"] },
   { to: "/einstellungen", label: "Einstellungen", icon: Settings, adminNur: true },
 ];
 
@@ -128,6 +157,7 @@ export default function Layout() {
   const { user, isLoading, logout } = useAuth({ redirectOnUnauthenticated: true });
   const [navOffen, setNavOffen] = useState(false);
   const [gruppenZugeklappt, setGruppenZugeklappt] = useState<Record<string, boolean>>(ladeGruppenZugeklappt);
+  const [supportOffen, setSupportOffen] = useState(false);
 
   // Sidebar klappt im Therapieplan-Detail automatisch ein (Icon-Leiste)
   const location = useLocation();
@@ -153,10 +183,14 @@ export default function Layout() {
     );
   }
 
-  const sichtbar = (e: NavEintrag) =>
-    (!e.adminNur || ich.data?.role === "admin") &&
-    (!e.recht || meineRechte.includes(e.recht)) &&
-    modulAktiv(e.to);
+  const sichtbar = (e: NavEintrag) => {
+    if (e.adminNur && ich.data?.role !== "admin") return false;
+    if (e.to === "/e-rechnungen" && meineRechte.includes("steuerberater")) return false;
+    const rechtErfuellt = !e.recht || (Array.isArray(e.recht)
+      ? e.recht.some((r) => meineRechte.includes(r))
+      : meineRechte.includes(e.recht));
+    return rechtErfuellt && modulAktiv(e.to);
+  };
 
   const gruppeKlappen = (id: string) => {
     setGruppenZugeklappt((z) => {
@@ -255,6 +289,16 @@ export default function Layout() {
           </div>
         )}
         <button
+          onClick={() => setSupportOffen(true)}
+          title="Support"
+          className={cn(
+            "mb-1.5 flex w-full items-center justify-center gap-1.5 rounded-md border border-teal-200 bg-teal-50 px-3 py-1.5 text-sm text-teal-700 transition-colors hover:bg-teal-100",
+            zugeklappt && "px-2",
+          )}
+        >
+          <LifeBuoy className="h-4 w-4" /> {!zugeklappt && "Support"}
+        </button>
+        <button
           onClick={logout}
           title="Abmelden"
           className={cn(
@@ -270,6 +314,7 @@ export default function Layout() {
           </div>
         )}
       </div>
+      <SupportDialog offen={supportOffen} onSchliessen={() => setSupportOffen(false)} />
     </div>
   );
 
@@ -318,7 +363,7 @@ export default function Layout() {
       </aside>
 
       <main className={cn("min-h-screen pt-14 md:pt-0 transition-all duration-200", zugeklappt ? "md:ml-14" : "md:ml-56")}>
-        <div className="mx-auto max-w-5xl px-4 py-6 md:px-8 md:py-8">
+        <div className={location.pathname.startsWith("/mail") ? "mx-auto max-w-none px-3 py-4" : "mx-auto max-w-5xl px-4 py-6 md:px-8 md:py-8"}>
           <Outlet />
         </div>
       </main>

@@ -204,6 +204,48 @@ const NEUE_SPALTEN: { tabelle: string; spalte: string; ddl: string }[] = [
   { tabelle: "rezepte", spalte: "finalized_at", ddl: "ALTER TABLE rezepte ADD COLUMN finalized_at TIMESTAMP NULL AFTER aktuelle_version" },
   { tabelle: "rezepte", spalte: "updated_at", ddl: "ALTER TABLE rezepte ADD COLUMN updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER created_at" },
   { tabelle: "qes_signierungen", spalte: "rezept_version", ddl: "ALTER TABLE qes_signierungen ADD COLUMN rezept_version INT NULL AFTER rezept_id" },
+  // ── Mail-Sync ReWaWi v1.20.4–v1.22.6 ──
+  // v1.20.4: UIDVALIDITY-Wache + Retry-Zähler
+  { tabelle: "email_konten", spalte: "uidvaliditaet", ddl: "ALTER TABLE email_konten ADD COLUMN uidvaliditaet TEXT NULL AFTER ordner_liste" },
+  { tabelle: "mail_entwuerfe", spalte: "versand_versuche", ddl: "ALTER TABLE mail_entwuerfe ADD COLUMN versand_versuche INT NOT NULL DEFAULT 0 AFTER geplantes_senden_am" },
+  // v1.20.5 (Bus #104): Notfall-Löschordner
+  { tabelle: "company_settings", spalte: "notfall_ordner_aktiv", ddl: "ALTER TABLE company_settings ADD COLUMN notfall_ordner_aktiv TINYINT(1) NOT NULL DEFAULT 1 AFTER undo_sende_sekunden" },
+  { tabelle: "company_settings", spalte: "notfall_stunden", ddl: "ALTER TABLE company_settings ADD COLUMN notfall_stunden INT NOT NULL DEFAULT 24 AFTER notfall_ordner_aktiv" },
+  // v1.20.2 (PaWaWi-Modell documents.ocr_*): persistenter OCR-Text an der Eingangsrechnung
+  { tabelle: "incoming_invoices", spalte: "ocr_text", ddl: "ALTER TABLE incoming_invoices ADD COLUMN ocr_text MEDIUMTEXT NULL AFTER beleg_mime" },
+  { tabelle: "incoming_invoices", spalte: "ocr_status", ddl: "ALTER TABLE incoming_invoices ADD COLUMN ocr_status VARCHAR(10) NULL AFTER ocr_text" },
+  // v1.21.2 (Bus #172): Standard-Absenderkonto
+  { tabelle: "company_settings", spalte: "standard_konto_id", ddl: "ALTER TABLE company_settings ADD COLUMN standard_konto_id BIGINT UNSIGNED NULL AFTER notfall_stunden" },
+  { tabelle: "kategorien", spalte: "typ", ddl: "ALTER TABLE kategorien ADD COLUMN typ VARCHAR(10) NOT NULL DEFAULT 'ausgabe' AFTER name" },
+  { tabelle: "company_settings", spalte: "steuerberater_email", ddl: "ALTER TABLE company_settings ADD COLUMN steuerberater_email VARCHAR(320) NULL AFTER standard_konto_id" },
+  { tabelle: "company_settings", spalte: "bank_konto", ddl: "ALTER TABLE company_settings ADD COLUMN bank_konto VARCHAR(10) NULL AFTER steuerberater_email" },
+  // v1.21.7: Papierkorb (weiches Löschen + Aufbewahrungsfrist)
+  { tabelle: "mail_mails", spalte: "geloescht_am", ddl: "ALTER TABLE mail_mails ADD COLUMN geloescht_am DATETIME NULL AFTER markiert" },
+  { tabelle: "mail_entwuerfe", spalte: "geloescht_am", ddl: "ALTER TABLE mail_entwuerfe ADD COLUMN geloescht_am DATETIME NULL AFTER versand_versuche" },
+  { tabelle: "company_settings", spalte: "papierkorb_tage", ddl: "ALTER TABLE company_settings ADD COLUMN papierkorb_tage INT NOT NULL DEFAULT 14 AFTER notfall_stunden" },
+  // v1.22.0: Signatur-Steuerung pro Konto
+  { tabelle: "email_konten", spalte: "signatur_aktiv", ddl: "ALTER TABLE email_konten ADD COLUMN signatur_aktiv TINYINT(1) NOT NULL DEFAULT 1 AFTER signatur_antwort" },
+  { tabelle: "email_konten", spalte: "signatur_position", ddl: "ALTER TABLE email_konten ADD COLUMN signatur_position VARCHAR(10) NOT NULL DEFAULT 'unten' AFTER signatur_aktiv" },
+  // v1.22.1: Mail-Übersetzung (lokale LibreTranslate-Instanz)
+  { tabelle: "mail_mails", spalte: "uebersetzung_deutsch", ddl: "ALTER TABLE mail_mails ADD COLUMN uebersetzung_deutsch MEDIUMTEXT NULL AFTER geloescht_am" },
+  { tabelle: "mail_mails", spalte: "uebersetzung_am", ddl: "ALTER TABLE mail_mails ADD COLUMN uebersetzung_am DATETIME NULL AFTER uebersetzung_deutsch" },
+  { tabelle: "company_settings", spalte: "libretranslate_url", ddl: "ALTER TABLE company_settings ADD COLUMN libretranslate_url VARCHAR(255) NULL AFTER papierkorb_tage" },
+  // v1.22.4 (#213): sichtbarer Fehler der Gesendet-Ablage · (#217): DSGVO-Blockliste
+  { tabelle: "mail_mails", spalte: "ablage_fehler", ddl: "ALTER TABLE mail_mails ADD COLUMN ablage_fehler TEXT NULL AFTER uebersetzung_am" },
+  { tabelle: "company_settings", spalte: "beleg_blockliste", ddl: "ALTER TABLE company_settings ADD COLUMN beleg_blockliste TEXT NULL AFTER libretranslate_url" },
+  // Optimistic Locking (v1.21.8): Zeitmarke für Versionsprüfung im Produktstamm
+  { tabelle: "products", spalte: "updated_at", ddl: "ALTER TABLE products ADD COLUMN updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER created_at" },
+  // Eingangsrechnungen: Typ, Bankbetrag, Teilzahlung und Freigabe-Workflow
+  { tabelle: "incoming_invoices", spalte: "typ", ddl: "ALTER TABLE incoming_invoices ADD COLUMN typ VARCHAR(20) NOT NULL DEFAULT 'rechnung' AFTER waehrung" },
+  { tabelle: "incoming_invoices", spalte: "betrag_bank", ddl: "ALTER TABLE incoming_invoices ADD COLUMN betrag_bank DECIMAL(12,2) NULL AFTER typ" },
+  { tabelle: "incoming_invoices", spalte: "bezahlt_betrag", ddl: "ALTER TABLE incoming_invoices ADD COLUMN bezahlt_betrag DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER betrag_bank" },
+  { tabelle: "incoming_invoices", spalte: "freigabe", ddl: "ALTER TABLE incoming_invoices ADD COLUMN freigabe VARCHAR(20) NOT NULL DEFAULT 'neu' AFTER bezahlt_betrag" },
+  { tabelle: "incoming_invoices", spalte: "freigegeben_am", ddl: "ALTER TABLE incoming_invoices ADD COLUMN freigegeben_am TIMESTAMP NULL AFTER freigabe" },
+  { tabelle: "incoming_invoices", spalte: "freigegeben_von", ddl: "ALTER TABLE incoming_invoices ADD COLUMN freigegeben_von VARCHAR(100) NULL AFTER freigegeben_am" },
+  // Banking: Kategorie/Kontierung je Transaktion
+  { tabelle: "bank_transaktionen", spalte: "kategorie_id", ddl: "ALTER TABLE bank_transaktionen ADD COLUMN kategorie_id BIGINT UNSIGNED NULL AFTER quell_id" },
+  // Hinweis: `termine` wird ausschließlich per CREATE TABLE angelegt und enthält
+  // kunden_id, erinnere_am, serie und serie_id bereits — keine ALTERs nötig.
 ];
 
 const NEUE_TABELLEN: { tabelle: string; ddl: string }[] = [
@@ -1002,6 +1044,83 @@ const NEUE_TABELLEN_2: { tabelle: string; ddl: string }[] = [
       UNIQUE INDEX kontakte_email_uniq (email)
     )`,
   },
+  // ReWaWi-Termine (Namespace kalenderTermine): einfache Kalender-Termine,
+  // Quelle u. a. Mail-iCal-Karten. Keine FKs — bewusst eigenständig.
+  {
+    tabelle: "termine",
+    ddl: `CREATE TABLE IF NOT EXISTS termine (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      datum DATE NOT NULL,
+      start_zeit VARCHAR(5) NULL,
+      end_zeit VARCHAR(5) NULL,
+      titel VARCHAR(255) NOT NULL,
+      beschreibung TEXT NULL,
+      farbe VARCHAR(12) NULL,
+      quelle VARCHAR(40) NOT NULL DEFAULT 'manuell',
+      mail_id BIGINT UNSIGNED NULL,
+      kunden_id BIGINT UNSIGNED NULL,
+      erinnere_am DATETIME NULL,
+      serie VARCHAR(20) NULL,
+      serie_id VARCHAR(36) NULL,
+      erstellt_von VARCHAR(40) NOT NULL DEFAULT 'mensch',
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX termine_datum (datum)
+    )`,
+  },
+  // PaWaWi-Übersetzungscache (war bisher nur in schema.sql enthalten)
+  {
+    tabelle: "translation_cache",
+    ddl: `CREATE TABLE IF NOT EXISTS translation_cache (
+      hash VARCHAR(32) NOT NULL,
+      quelle TEXT NOT NULL,
+      ziel_sprache VARCHAR(8) NOT NULL,
+      ziel TEXT NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (hash)
+    )`,
+  },
+  // Banking: Auto-Kategorisierungsregeln
+  {
+    tabelle: "bank_regeln",
+    ddl: `CREATE TABLE IF NOT EXISTS bank_regeln (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      kategorie_id BIGINT UNSIGNED NOT NULL,
+      pattern VARCHAR(500) NOT NULL,
+      feld ENUM('name','zweck') NOT NULL DEFAULT 'name',
+      prio INT NOT NULL DEFAULT 10,
+      aktiv TINYINT(1) NOT NULL DEFAULT 1,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT bank_regeln_kategorie_fk FOREIGN KEY (kategorie_id) REFERENCES kategorien(id) ON DELETE CASCADE
+    )`,
+  },
+  // Kanzlei: Klärungen am Beleg + GoBD-Zugriffsprotokoll
+  {
+    tabelle: "beleg_klaerungen",
+    ddl: `CREATE TABLE IF NOT EXISTS beleg_klaerungen (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      incoming_invoice_id BIGINT UNSIGNED NOT NULL,
+      frage TEXT NOT NULL,
+      antwort TEXT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'offen',
+      frage_von VARCHAR(100) NOT NULL,
+      antwort_von VARCHAR(100) NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      CONSTRAINT beleg_klaerungen_beleg_fk FOREIGN KEY (incoming_invoice_id) REFERENCES incoming_invoices(id) ON DELETE CASCADE
+    )`,
+  },
+  {
+    tabelle: "kanzlei_log",
+    ddl: `CREATE TABLE IF NOT EXISTS kanzlei_log (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      user_id BIGINT UNSIGNED NULL,
+      benutzername VARCHAR(100) NULL,
+      pfad VARCHAR(255) NOT NULL,
+      erstellt_am TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT kanzlei_log_user_fk FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+    )`,
+  },
   // Rezept-/Attest-Versionen (1.30.0)
   {
     tabelle: "rezept_versionen",
@@ -1026,6 +1145,8 @@ const NEUE_INDIZES: { tabelle: string; index: string; ddl: string }[] = [
   { tabelle: "users", index: "users_username_unique", ddl: "ALTER TABLE users ADD UNIQUE INDEX users_username_unique (username)" },
   { tabelle: "customers", index: "customers_patienten_nr_unique", ddl: "ALTER TABLE customers ADD UNIQUE INDEX customers_patienten_nr_unique (patienten_nr)" },
   { tabelle: "rezepte", index: "rezepte_gruppe_idx", ddl: "ALTER TABLE rezepte ADD INDEX rezepte_gruppe_idx (gruppe_id)" },
+  { tabelle: "bank_transaktionen", index: "bank_tx_kategorie_idx", ddl: "ALTER TABLE bank_transaktionen ADD INDEX bank_tx_kategorie_idx (kategorie_id)" },
+  { tabelle: "incoming_invoices", index: "incoming_eindeutig", ddl: "ALTER TABLE incoming_invoices ADD UNIQUE INDEX incoming_eindeutig (lieferant_name, nummer, typ)" },
 ];
 
 // Spalten-Aenderungen (Enum-Erweiterungen, idempotent per information_schema)
@@ -1088,6 +1209,26 @@ const SCHEMA_UPDATES: { name: string; check: (db: string) => string; ddl: string
     check: (db) =>
       `SELECT IS_NULLABLE AS v FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='${db}' AND TABLE_NAME='documents' AND COLUMN_NAME='patient_id' AND IS_NULLABLE='YES'`,
     ddl: "ALTER TABLE documents MODIFY patient_id BIGINT UNSIGNED NULL",
+  },
+  {
+    // Rechnung und Gutschrift desselben Lieferanten dürfen dieselbe Nummer haben.
+    // Der Schritt läuft nur, wenn ein alter Index ohne typ existiert; ein fehlender
+    // Index wurde bereits durch NEUE_INDIZES mit der neuen Definition angelegt.
+    name: "incoming_eindeutig um typ erweitern",
+    check: (db) => `SELECT 1 AS v FROM information_schema.TABLES t
+      WHERE t.TABLE_SCHEMA='${db}' AND t.TABLE_NAME='incoming_invoices'
+      AND (
+        NOT EXISTS (
+          SELECT 1 FROM information_schema.STATISTICS s
+          WHERE s.TABLE_SCHEMA='${db}' AND s.TABLE_NAME='incoming_invoices' AND s.INDEX_NAME='incoming_eindeutig'
+        )
+        OR EXISTS (
+          SELECT 1 FROM information_schema.STATISTICS s
+          WHERE s.TABLE_SCHEMA='${db}' AND s.TABLE_NAME='incoming_invoices'
+            AND s.INDEX_NAME='incoming_eindeutig' AND s.COLUMN_NAME='typ'
+        )
+      )`,
+    ddl: "ALTER TABLE incoming_invoices DROP INDEX incoming_eindeutig, ADD UNIQUE INDEX incoming_eindeutig (lieferant_name, nummer, typ)",
   },
 ];
 

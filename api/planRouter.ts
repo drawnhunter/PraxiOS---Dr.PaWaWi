@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 import { z } from "zod";
 import { TRPCError } from "@trpc/server";
 import { and, asc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
@@ -328,7 +329,7 @@ export const planRouter = createRouter({
         for (const wt of wochentageSortiert) {
           const d = new Date(montag);
           d.setUTCDate(montag.getUTCDate() + woche * 7 + (wt - 1));
-          const iso = d.toISOString().slice(0, 10);
+          const iso = datumBerlin(d);
           // Nur Tage ab dem Startdatum aufnehmen
           if (iso >= input.startDatum) tage.push(iso);
         }

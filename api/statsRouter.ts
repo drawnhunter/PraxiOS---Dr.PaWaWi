@@ -1,20 +1,26 @@
+import { heuteBerlin } from "./lib/datum";
 // Statistik-Auswertungen (nur finalisierte Rechnungen; Entwuerfe und
 // Stornos fliessen nicht ein). Datenmengen sind klein — die Aggregation
 // erfolgt bewusst im Speicher statt in SQL.
 import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
-import { createRouter, rechtQuery } from "./middleware";
+import { createRouter, istSteuerberater, rechtQueryEines } from "./middleware";
 import { getDb } from "./queries/connection";
 import { invoices, invoiceItems, incomingInvoices, companySettings } from "@db/schema";
+import { pseudonymFuerKundeId } from "./lib/pseudonym";
+import { ladeGutschriftSummen, offenerRechnungsbetrag } from "./queries/invoicing";
 
 const zodMonat = z.object({ monat: z.string().regex(/^\d{4}-\d{2}$/) });
 
 export const statsRouter = createRouter({
-  uebersicht: rechtQuery("abrechnung").query(async () => {
+  uebersicht: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async () => {
     const db = getDb();
-    const finale = await db.select().from(invoices).where(and(eq(invoices.status, "finalisiert"), ne(invoices.typ, "proforma")));
+    const [finale, gutschriften] = await Promise.all([
+      db.select().from(invoices).where(and(eq(invoices.status, "finalisiert"), ne(invoices.typ, "proforma"))),
+      ladeGutschriftSummen(),
+    ]);
 
-    const heute = new Date().toISOString().slice(0, 10);
+    const heute = heuteBerlin();
     const jahr = heute.slice(0, 4);
     const monat = heute.slice(0, 7);
     const summe = (arr: typeof finale, f: (r: (typeof finale)[number]) => number) =>
@@ -23,7 +29,7 @@ export const statsRouter = createRouter({
     const imJahr = finale.filter((r) => r.rechnungsdatum.startsWith(jahr));
     const imMonat = finale.filter((r) => r.rechnungsdatum.startsWith(monat));
     const offenPosten = finale.filter(
-      (r) => Number(r.brutto) - Number(r.bezahltBetrag) > 0.004,
+      (r) => offenerRechnungsbetrag(r, gutschriften) > 0.004,
     );
     const ueberfaellig = offenPosten.filter((r) => r.faelligkeitsdatum < heute);
 
@@ -38,26 +44,29 @@ export const statsRouter = createRouter({
       schnittBetrag:
         imJahr.length > 0 ? summe(imJahr, (r) => Number(r.brutto)) / imJahr.length : 0,
       offenAnzahl: offenPosten.length,
-      offenBetrag: summe(offenPosten, (r) => Number(r.brutto) - Number(r.bezahltBetrag)),
+      offenBetrag: summe(offenPosten, (r) => offenerRechnungsbetrag(r, gutschriften)),
       ueberfaelligAnzahl: ueberfaellig.length,
       ueberfaelligBetrag: summe(
         ueberfaellig,
-        (r) => Number(r.brutto) - Number(r.bezahltBetrag),
+        (r) => offenerRechnungsbetrag(r, gutschriften),
       ),
     };
   }),
 
   /** Liquiditätsplanung: Monatsmatrix eines Jahres + Budget + Ampel. */
-  liquiditaet: rechtQuery("abrechnung")
+  liquiditaet: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ jahr: z.number().int().min(2000).max(2100) }))
     .query(async ({ input }) => {
       const db = getDb();
       const jahr = String(input.jahr);
-      const heute = new Date().toISOString().slice(0, 10);
+      const heute = heuteBerlin();
       const laufenderMonat = heute.slice(0, 7);
 
-      const finale = await db.select().from(invoices).where(and(eq(invoices.status, "finalisiert"), ne(invoices.typ, "proforma")));
-      const eingehende = await db.select().from(incomingInvoices);
+      const [finale, eingehende, gutschriften] = await Promise.all([
+        db.select().from(invoices).where(and(eq(invoices.status, "finalisiert"), ne(invoices.typ, "proforma"))),
+        db.select().from(incomingInvoices),
+        ladeGutschriftSummen(),
+      ]);
       const settings = await db.query.companySettings.findFirst({
         where: eq(companySettings.id, 1),
       });
@@ -86,7 +95,7 @@ export const statsRouter = createRouter({
             e.umsatzNetto += Number(r.netto);
             e.umsatzBrutto += Number(r.brutto);
             e.rechnungen += 1;
-            if (Number(r.brutto) - Number(r.bezahltBetrag) > 0.004) e.rechnungenOffen += 1;
+            if (offenerRechnungsbetrag(r, gutschriften) > 0.004) e.rechnungenOffen += 1;
           }
         }
         if (r.bezahltAm && Number(r.bezahltBetrag) > 0 && r.bezahltAm.startsWith(jahr)) {
@@ -103,6 +112,30 @@ export const statsRouter = createRouter({
         if (!r.bezahltAm) e.eingangsOffen += 1;
       }
 
+      // Kategorisierte Bank-Ausgaben OHNE Belegbezug (POS ohne Rechnung):
+      // zählen zusätzlich — Dedup-Regel wie beim DATEV-Export (ReWaWi v1.19).
+      const { bankTransaktionen } = await import("@db/schema");
+      const { isNull, lt, sql } = await import("drizzle-orm");
+      const bankAusgaben = await db
+        .select()
+        .from(bankTransaktionen)
+        .where(
+          and(
+            lt(bankTransaktionen.betrag, "0"),
+            isNull(bankTransaktionen.invoiceId),
+            isNull(bankTransaktionen.incomingInvoiceId),
+            sql`${bankTransaktionen.kategorieId} IS NOT NULL`,
+          ),
+        );
+      for (const t of bankAusgaben) {
+        if (!t.datum.startsWith(jahr)) continue;
+        const e = monate.get(t.datum.slice(0, 7));
+        if (e) e.ausgaben += Math.abs(Number(t.betrag));
+      }
+      const ausgabenBankJahr = bankAusgaben
+        .filter((t) => t.datum.startsWith(jahr))
+        .reduce((a, t) => a + Math.abs(Number(t.betrag)), 0);
+
       const liste = [...monate.values()];
       // Vergangene Monate des Jahres (für Budget-Erreichung fair rechnen)
       const vergangene = liste.filter((m) => m.monat <= (input.jahr === Number(heute.slice(0, 4)) ? laufenderMonat : "9999"));
@@ -113,8 +146,8 @@ export const statsRouter = createRouter({
 
       // Aktuell offen (stichtaggenau, nicht monatsbezogen)
       const offenKunden = finale
-        .filter((r) => Number(r.brutto) - Number(r.bezahltBetrag) > 0.004)
-        .reduce((a, r) => a + Number(r.brutto) - Number(r.bezahltBetrag), 0);
+        .filter((r) => offenerRechnungsbetrag(r, gutschriften) > 0.004)
+        .reduce((a, r) => a + offenerRechnungsbetrag(r, gutschriften), 0);
       const offenLieferanten = eingehende
         .filter((r) => !r.bezahltAm)
         .reduce((a, r) => a + Number(r.brutto), 0);
@@ -150,6 +183,7 @@ export const statsRouter = createRouter({
         monate: liste,
         einnahmenJahr,
         ausgabenJahr,
+        ausgabenBankJahr,
         umsatzJahrNetto,
         umsatzJahrBrutto,
         differenzJahr: einnahmenJahr - ausgabenJahr,
@@ -164,7 +198,7 @@ export const statsRouter = createRouter({
     }),
 
   /** Monatsbudget setzen (Liquiditätsplanung). */
-  budgetSetzen: rechtQuery("abrechnung")
+  budgetSetzen: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ monatsBudget: z.number().min(0).nullable() }))
     .mutation(async ({ input }) => {
       await getDb()
@@ -176,7 +210,7 @@ export const statsRouter = createRouter({
       return { ok: true };
     }),
 
-  verlauf: rechtQuery("abrechnung").query(async () => {
+  verlauf: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async () => {
     const finale = await getDb()
       .select()
       .from(invoices)
@@ -209,8 +243,10 @@ export const statsRouter = createRouter({
     return out;
   }),
 
-  top: rechtQuery("abrechnung").query(async () => {
+  top: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async ({ ctx }) => {
     const db = getDb();
+    const stb = await istSteuerberater(ctx);
+    const kundenStamm = stb ? await db.query.customers.findMany() : [];
     const finale = await db.select().from(invoices).where(and(eq(invoices.status, "finalisiert"), ne(invoices.typ, "proforma")));
     const items = await db.select().from(invoiceItems);
     const finaleIds = new Set(finale.map((r) => r.id));
@@ -218,10 +254,11 @@ export const statsRouter = createRouter({
     // Top-Kunden nach Umsatz (netto)
     const kundenMap = new Map<string, { umsatz: number; anzahl: number }>();
     for (const r of finale) {
-      const e = kundenMap.get(r.kundeName) ?? { umsatz: 0, anzahl: 0 };
+      const name = stb ? pseudonymFuerKundeId(kundenStamm, r.customerId) : r.kundeName;
+      const e = kundenMap.get(name) ?? { umsatz: 0, anzahl: 0 };
       e.umsatz += Number(r.netto);
       e.anzahl += 1;
-      kundenMap.set(r.kundeName, e);
+      kundenMap.set(name, e);
     }
     const kunden = [...kundenMap.entries()]
       .map(([name, v]) => ({ name, ...v }))
@@ -266,7 +303,7 @@ export const statsRouter = createRouter({
 
   // UStVA-Hilfsblatt: Umsatzsteuer (Ausgangsrechnungen) minus Vorsteuer
   // (Eingangsrechnungen) je Monat — Werte zum Uebertragen in Mein ELSTER.
-  ustva: rechtQuery("abrechnung")
+  ustva: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(zodMonat)
     .query(async ({ input }) => {
       const db = getDb();

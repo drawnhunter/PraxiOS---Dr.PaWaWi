@@ -1,7 +1,8 @@
 import { z } from "zod";
 import {
   createRouter,
-  rechtQuery,
+  istSteuerberater,
+  rechtQueryEines,
 } from "./middleware";
 import { getDb } from "./queries/connection";
 import {
@@ -11,6 +12,7 @@ import {
   companySettings,
 } from "@db/schema";
 import { eq, desc } from "drizzle-orm";
+import { maskiereKundenSnapshot, pseudonymFuerKundeId } from "./lib/pseudonym";
 import {
   computeTotals,
   centToDecimal,
@@ -52,19 +54,42 @@ async function ladeGutschriftMitDetails(id: number) {
   return gutschrift;
 }
 
+function maskiereGutschrift<T extends typeof creditNotes.$inferSelect & { invoice: typeof invoices.$inferSelect }>(
+  gutschrift: T,
+  kunden: { id: number; synonym: string | null }[],
+) {
+  const pseudonym = pseudonymFuerKundeId(kunden, gutschrift.invoice.customerId);
+  return {
+    ...maskiereKundenSnapshot(gutschrift, pseudonym),
+    invoice: {
+      ...maskiereKundenSnapshot(gutschrift.invoice, pseudonym),
+      bemerkung: null,
+      pdfNotiz: null,
+    },
+  };
+}
+
 export const creditNoteRouter = createRouter({
-  list: rechtQuery("abrechnung").query(async () => {
-    return getDb().query.creditNotes.findMany({
+  list: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"]).query(async ({ ctx }) => {
+    const rows = await getDb().query.creditNotes.findMany({
       orderBy: [desc(creditNotes.createdAt)],
       with: { invoice: true },
     });
+    if (!(await istSteuerberater(ctx))) return rows;
+    const kunden = await getDb().query.customers.findMany();
+    return rows.map((g) => maskiereGutschrift(g, kunden));
   }),
 
-  get: rechtQuery("abrechnung")
+  get: rechtQueryEines(["abrechnung", "kanzlei", "steuerberater"])
     .input(z.object({ id: z.number() }))
-    .query(({ input }) => ladeGutschriftMitDetails(input.id)),
+    .query(async ({ input, ctx }) => {
+      const gutschrift = await ladeGutschriftMitDetails(input.id);
+      if (!gutschrift || !(await istSteuerberater(ctx))) return gutschrift;
+      const kunden = await getDb().query.customers.findMany();
+      return maskiereGutschrift(gutschrift, kunden);
+    }),
 
-  updateDraft: rechtQuery("abrechnung")
+  updateDraft: rechtQueryEines(["abrechnung"])
     .input(z.object({ id: z.number(), kopf: kopfInput, items: z.array(itemInput) }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -112,7 +137,7 @@ export const creditNoteRouter = createRouter({
     }),
 
   /** Finalisieren: ST-Nummer vergeben. Bei Vollstorno wird die Rechnung storniert. */
-  finalize: rechtQuery("abrechnung")
+  finalize: rechtQueryEines(["abrechnung"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();
@@ -179,7 +204,7 @@ export const creditNoteRouter = createRouter({
       return { nummer };
     }),
 
-  delete: rechtQuery("abrechnung")
+  delete: rechtQueryEines(["abrechnung"])
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const db = getDb();

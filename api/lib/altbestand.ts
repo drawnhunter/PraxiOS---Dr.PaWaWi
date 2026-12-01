@@ -1,3 +1,4 @@
+import { datumBerlin } from "./datum";
 // Geteilter Altbestand-Buchungskern: wird vom CSV-Import (invoiceImportRouter)
 // und vom Datei-Import (SumUp-PDF / XRechnung) gemeinsam genutzt.
 // Importiert mit ORIGINAL-Nummern als finalisierte Belege — der eigene
@@ -42,7 +43,7 @@ export interface AltbestandErgebnis {
 function plusTage(iso: string, tage: number): string {
   const d = new Date(iso + "T00:00:00Z");
   d.setUTCDate(d.getUTCDate() + tage);
-  return d.toISOString().slice(0, 10);
+  return datumBerlin(d);
 }
 
 /** Hebt den eigenen Nummernkreis an, wenn die importierte Nummer im eigenen Format liegt. */

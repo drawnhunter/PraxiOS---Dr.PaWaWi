@@ -1,3 +1,4 @@
+import { datumBerlin } from "./lib/datum";
 // ── PraxiOS: Terminerinnerungen per E-Mail (Scheduler + manueller Versand) ─
 // Läuft alle 30 Minuten im App-Prozess: findet geplante Einträge in
 // `erinnerung_tage_vorher` Tagen, verschickt Erinnerung per SMTP an die
@@ -32,7 +33,7 @@ async function verarbeiteFaellige(): Promise<{ gesendet: number; uebersprungen: 
 
   const ziel = new Date();
   ziel.setDate(ziel.getDate() + (s.erinnerungTageVorher ?? 1));
-  const zielIso = ziel.toISOString().slice(0, 10);
+  const zielIso = datumBerlin(ziel);
 
   const rows = await db
     .select({

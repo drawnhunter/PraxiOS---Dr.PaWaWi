@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../../api/router";
 import { trpc } from "@/providers/trpc";
-import { datum } from "@/lib/format";
+import { datum, heuteLokal, tagePlus } from "@/lib/format";
 import { gruppiereNachPatient } from "@/lib/kalenderGruppe";
 import { ENTRY_STATUS, type EntryStatus } from "@contracts/constants";
 import { cn } from "@/lib/utils";
@@ -59,18 +59,12 @@ export function datumZuKw(datumIso: string): { jahr: number; kw: number } {
 
 /** Heutiges Datum als „JJJJ-MM-TT“ (lokale Zeit). */
 export function heuteIso(): string {
-  const jetzt = new Date();
-  const j = jetzt.getFullYear();
-  const m = String(jetzt.getMonth() + 1).padStart(2, "0");
-  const t = String(jetzt.getDate()).padStart(2, "0");
-  return `${j}-${m}-${t}`;
+  return heuteLokal();
 }
 
 /** n Tage zu einem ISO-Datum addieren (negativ = abziehen). */
 export function tageAddieren(iso: string, n: number): string {
-  const d = new Date(iso + "T00:00:00Z");
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
+  return tagePlus(iso, n);
 }
 
 // ── Typen aus dem Router ────────────────────────────────────────────────────

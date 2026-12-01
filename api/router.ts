@@ -24,6 +24,7 @@ import { invoiceImportRouter } from "./invoiceImportRouter";
 import { therapyImportRouter } from "./therapyImportRouter";
 import { planRouter } from "./planRouter";
 import { calendarRouter } from "./calendarRouter";
+import { kalenderRouter } from "./kalenderRouter";
 import { onlineTerminRouter } from "./onlineTerminRouter";
 import { kostenplanRouter } from "./kostenplanRouter";
 import { documentRouter } from "./documentRouter";
@@ -47,6 +48,8 @@ import { bankTransaktionenRouter } from "./bankTransaktionenRouter";
 import { supportRouter } from "./supportRouter";
 import { portalRouter } from "./portalRouter";
 import { portalAdminRouter } from "./portalAdminRouter";
+import { berichteRouter } from "./berichteRouter";
+import { rueckfragenRouter } from "./rueckfragenRouter";
 
 export const appRouter = createRouter({
   ping: publicQuery.query(() => ({ ok: true, ts: Date.now(), version: APP_VERSION })),
@@ -72,6 +75,9 @@ export const appRouter = createRouter({
   // PraxisWerk-Akte
   plaene: planRouter,
   kalender: calendarRouter,
+  // ReWaWi-Termine (Mail-iCal → Termin): eigener Namespace, NICHT die
+  // Praxiswoche (kalender = planEntries der Therapiepläne)
+  kalenderTermine: kalenderRouter,
   onlineTermine: onlineTerminRouter,
   kostenplaene: kostenplanRouter,
   dokumente: documentRouter,
@@ -96,6 +102,9 @@ export const appRouter = createRouter({
   portal: portalRouter,
   portalAdmin: portalAdminRouter,
   leistungen: productRouter, // Alias für Akte-Seiten (gleicher Katalog)
+  // ReWaWi: Berichtszentrale + Kanzlei-Klärungen (Banking/Eingangsbelege-Fusion)
+  berichte: berichteRouter,
+  klaerungen: rueckfragenRouter,
 });
 
 export type AppRouter = typeof appRouter;
